@@ -123,6 +123,12 @@ const MAX_AI_MATCHES = Number(process.env.MAX_AI_MATCHES || 40); // how many top
 // ----- Model tuning -----
 let W_MKT = Number(process.env.W_MARKET || 0.62);  // market odds are the strongest single signal
 let W_FORM = Number(process.env.W_FORM || 0.30);   // team-rating Poisson model
+const JURY_SIZE = Number(process.env.JURY_SIZE || 5);          // jury: max free AI models asked about each match (spread over every provider that has a key)
+const JURY_MIN = Number(process.env.JURY_MIN || 2);            // jury: fewer valid votes than this = no AI opinion at all
+const JURY_PAR = Number(process.env.JURY_PARALLEL || 2);       // jury: models asked at the same time (free tiers rate-limit)
+const JURY_VETO = Number(process.env.JURY_VETO || 0.08);       // ranking penalty when the jury's top outcome differs from the pick
+const JURY_STRICT = process.env.JURY_STRICT === 'on';          // on = a jury that disagrees with a pick removes it from every list
+const PRED_KEEP_HOURS = Number(process.env.PRED_KEEP_HOURS || 30); // prediction records are deleted this long after kickoff (once shown); 0 = never delete
 const W_AI = Number(process.env.W_AI || 0.05);       // small LLMs scored worst in /stats -> very low weight (was 0.15)
 const AI_MAX_DEV = Number(process.env.AI_MAX_DEV || 0.08); // LLM may move each outcome at most +-8 pts away from the market
 const FORM_HALF_LIFE_DAYS = Number(process.env.FORM_HALF_LIFE_DAYS || 75); // older results count less
@@ -1270,7 +1276,7 @@ async function discoverModels() {
     if (PROVIDER === 'openrouter') ids = ids.filter((id) => id.endsWith(':free'));
     ids.sort((a, b) => modelScore(b) - modelScore(a));
     const pref = PRESET.models.split(',').map((x) => x.trim()).filter((x) => ids.includes(x)); // your preset models win when available
-    const picked = [...new Set([...pref, ...ids])].slice(0, 3);
+    const picked = [...new Set([...pref, ...ids])].slice(0, Math.max(3, JURY_SIZE));
     if (!picked.length) { console.log('Model discovery: provider returned no usable chat models.'); return false; }
     HF_MODELS.splice(0, HF_MODELS.length, ...picked);
     console.log(`AI models auto-selected from ${AI_BASE_URL}: ${picked.join(', ')}`);
@@ -1281,6 +1287,101 @@ async function discoverModels() {
   }
 }
 let discoveryDone = Promise.resolve();
+
+// Did the jury (2+ valid votes) pick a different outcome than the one we are about to publish?
+const juryAgainst = (st, k) => !!(st && st.ai && st.ai.votes >= JURY_MIN && argmax(st.ai.probs) !== k);
+const juryUnanimous = (st, k) => !!(st && st.ai && st.ai.votes >= 3 && st.ai.agree === 1 && argmax(st.ai.probs) === k);
+// ---------- AI JURY ----------
+// Every free model that is available (all providers that have a key in .env) gets the SAME data and votes independently.
+// The verdict is a log-linear average of the votes (the single most deviant vote is dropped when 4+ jurors answer).
+// `agree` = share of jurors whose top outcome equals the verdict, `spread` = how far apart the jurors are (0 = identical).
+function juryMembers() {
+  const groups = new Map();
+  const add = (provider, url, key, models) => {
+    for (const model of models) {
+      const id = url.replace(/\/+$/, '') + '|' + model;
+      if ((deadModels.get(id) || 0) > Date.now()) continue;
+      if (!groups.has(provider)) groups.set(provider, []);
+      const g = groups.get(provider);
+      if (!g.some((x) => x.id === id)) g.push({ id, provider, url: url.replace(/\/+$/, ''), key, model });
+    }
+  };
+  if (AI_ON) add(PROVIDER, AI_BASE_URL, AI_USE_KEY, HF_MODELS);
+  if (AI_ON) for (const p of KEYED) { // a juror from another provider is worth more than a second model from the same one
+    if (p === PROVIDER) continue;
+    const pr = PRESETS[p];
+    if (pr && pr.key) add(p, pr.url, pr.key, pr.models.split(',').map((x) => x.trim()).filter(Boolean));
+  }
+  const out = [], lists = [...groups.values()];
+  for (let i = 0; out.length < JURY_SIZE && lists.some((l) => l[i]); i++) for (const l of lists) if (l[i] && out.length < JURY_SIZE) out.push(l[i]);
+  return out;
+}
+const tvDist = (a, b) => 0.5 * ['H', 'D', 'A'].reduce((s, k) => s + Math.abs(a[k] - b[k]), 0);
+function juryVerdict(votes) {
+  let v = votes.slice();
+  const med = {};
+  for (const k of ['H', 'D', 'A']) { const x = v.map((y) => y.probs[k]).sort((a, b) => a - b); med[k] = x.length % 2 ? x[(x.length - 1) / 2] : (x[x.length / 2 - 1] + x[x.length / 2]) / 2; }
+  if (v.length >= 4) { v.sort((a, b) => tvDist(b.probs, med) - tvDist(a.probs, med)); v = v.slice(1); }
+  const out = { H: 0, D: 0, A: 0 };
+  for (const y of v) for (const k of ['H', 'D', 'A']) out[k] += Math.log(Math.max(y.probs[k], 1e-6)) / v.length;
+  let t = 0;
+  for (const k of ['H', 'D', 'A']) { out[k] = Math.exp(out[k]); t += out[k]; }
+  for (const k of ['H', 'D', 'A']) out[k] /= t;
+  const top = argmax(out);
+  const agreeN = v.filter((y) => argmax(y.probs) === top).length;
+  const spread = v.length > 1 ? v.reduce((s, y) => s + tvDist(y.probs, out), 0) / v.length : 0;
+  const voice = v.find((y) => argmax(y.probs) === top && y.reason) || v[0];
+  return { probs: out, votes: v.length, agreeN, agree: agreeN / v.length, spread, top, reason: voice.reason || '', model: `Jury of ${v.length} (${agreeN}/${v.length} agree)` };
+}
+
+async function askJuror(mb, prompt) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(`${mb.url}/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(mb.key ? { Authorization: `Bearer ${mb.key}` } : {}) },
+        body: JSON.stringify({
+          model: mb.model,
+          max_tokens: /gpt-oss|qwen3/i.test(mb.model) ? 1500 : 250, // reasoning models need room to think before the JSON
+          temperature: 0.2,
+          ...(/gpt-oss/i.test(mb.model) ? { reasoning_effort: 'low', include_reasoning: false } : {}),
+          messages: [
+            { role: 'system', content: 'You are a careful football analyst on a jury of analysts. Base your estimate mainly on the previous matches of both teams given below (recent results, goals scored and conceded, home/away record, opponents faced) and compare it with the bookmaker prices. Do not simply copy the bookmaker: say where you genuinely differ. Use only the data provided. Never invent injuries, lineups or news. Reply with JSON only.' },
+            { role: 'user', content: prompt },
+          ],
+        }),
+        signal: AbortSignal.timeout(AI_TIMEOUT_MS),
+      });
+      if (!res.ok) {
+        const body = await res.text().catch(() => '');
+        console.log(`Juror ${mb.provider}/${mb.model} HTTP ${res.status}: ${body.slice(0, 200)}`);
+        const err = new Error('HTTP ' + res.status);
+        err.status = res.status;
+        throw err;
+      }
+      const j = await res.json();
+      const txt = (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '';
+      const o = JSON.parse((txt.match(/\{[\s\S]*\}/) || [])[0]);
+      const h = Number(o.home), d = Number(o.draw), a = Number(o.away);
+      if (![h, d, a].every((x) => Number.isFinite(x) && x >= 0) || h + d + a <= 0) throw new Error('bad numbers');
+      const sum = h + d + a;
+      return { probs: { H: h / sum, D: d / sum, A: a / sum }, reason: String(o.reason || '').slice(0, 200), model: mb.model, provider: mb.provider };
+    } catch (e) {
+      const code = (e.cause && e.cause.code) || '';
+      if (['EAI_AGAIN', 'ENOTFOUND', 'ECONNREFUSED', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT'].includes(code)) { deadModels.set(mb.id, Date.now() + 5 * 60e3); return null; }
+      if (e.status === 402) { deadModels.set(mb.id, Date.now() + 6 * 3600e3); return null; }
+      if (e.status === 429 && attempt === 0) { await sleep(8000); continue; }
+      if (e.status === 429) { deadModels.set(mb.id, Date.now() + 10 * 60e3); return null; }
+      if ([400, 401, 403, 404].includes(e.status)) {
+        deadModels.set(mb.id, Date.now() + 24 * 3600e3);
+        if (mb.provider === PROVIDER && [400, 404].includes(e.status)) discoverModels().catch(() => {}); // renamed/retired -> pick current models
+        return null;
+      }
+      if (attempt === 1 || e.message === 'bad numbers') { if (e.message !== 'bad numbers') console.log(`Juror ${mb.model} failed:`, code || e.message); return null; }
+    }
+  }
+  return null;
+}
 
 async function hfPredict(m, st) {
   if (!AI_ON || Date.now() < aiPausedUntil) return null;
@@ -1309,74 +1410,15 @@ async function hfPredict(m, st) {
     'Estimate the probabilities of home win, draw and away win. Respond with ONLY JSON like {"home":45,"draw":28,"away":27,"reason":"max 25 words"}. Percentages must sum to 100.',
   ].filter(Boolean).join('\n');
 
-  for (const model of HF_MODELS) {
-    if ((deadModels.get(model) || 0) > Date.now()) continue;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        const res = await fetch(`${AI_BASE_URL}/chat/completions`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...(AI_USE_KEY ? { Authorization: `Bearer ${AI_USE_KEY}` } : {}) },
-          body: JSON.stringify({
-            model,
-            max_tokens: /gpt-oss|qwen3/i.test(model) ? 1500 : 250, // reasoning models need room to think before the JSON
-            temperature: 0.2,
-            ...(/gpt-oss/i.test(model) ? { reasoning_effort: 'low', include_reasoning: false } : {}),
-            messages: [
-              { role: 'system', content: 'You are a careful football analyst. Base your estimate mainly on the previous matches of both teams given below (recent results, goals scored and conceded, home/away record, opponents faced) and compare it with the bookmaker prices. Use only the data provided. Never invent injuries, lineups or news. Reply with JSON only.' },
-              { role: 'user', content: prompt },
-            ],
-          }),
-          signal: AbortSignal.timeout(AI_TIMEOUT_MS),
-        });
-        if (!res.ok) {
-          const body = await res.text().catch(() => '');
-          console.log(`AI ${res.status} from ${AI_BASE_URL} model=${model}: ${body.slice(0, 300)}`);
-          const err = new Error('HTTP ' + res.status);
-          err.status = res.status;
-          throw err;
-        }
-        const j = await res.json();
-        const txt = (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '';
-        const o = JSON.parse((txt.match(/\{[\s\S]*\}/) || [])[0]);
-        const h = Number(o.home), d = Number(o.draw), a = Number(o.away);
-        if (![h, d, a].every((x) => Number.isFinite(x) && x >= 0) || h + d + a <= 0) throw new Error('bad numbers');
-        const sum = h + d + a;
-        return { probs: { H: h / sum, D: d / sum, A: a / sum }, reason: String(o.reason || '').slice(0, 200), model };
-      } catch (e) {
-        const code = (e.cause && e.cause.code) || '';
-        if (['EAI_AGAIN', 'ENOTFOUND', 'ECONNREFUSED', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT'].includes(code)) {
-          aiPausedUntil = Date.now() + 5 * 60e3;
-          console.log(
-            code === 'ECONNREFUSED'
-              ? `AI server not running at ${AI_BASE_URL} (is the AI host/Ollama up?). AI paused 5 min; using odds + form model.`
-              : `Cannot reach AI host ${AI_BASE_URL} (${code} = DNS/network problem on this PC). AI paused 5 min; using odds + form model.`
-          );
-          return null;
-        }
-        if (e.status === 402) {
-          const alreadyPaused = Date.now() < aiPausedUntil;
-          aiPausedUntil = Date.now() + 6 * 3600e3;
-          if (!alreadyPaused) console.log(`AI provider "${PROVIDER}" has no credits left (HTTP 402). AI paused for 6h; continuing with odds + form model. Add another key (GROQ_API_KEY / OPENROUTER_API_KEY / GEMINI_API_KEY) or set AI_PROVIDER to switch.`);
-          return null;
-        }
-        if (e.status === 429 && attempt < 2) {
-          await sleep(16000); // free anonymous tiers allow roughly 1 request / 15s
-          continue;
-        }
-        if ([400, 401, 403, 404].includes(e.status)) {
-          deadModels.set(model, Date.now() + 24 * 3600e3);
-          console.log(`AI model ${model} rejected (HTTP ${e.status}) - disabled for 24h.`);
-          if ([400, 404].includes(e.status)) discoverModels().catch(() => {}); // model renamed/retired -> pick current ones automatically
-        } else if (e.status === 429) {
-          deadModels.set(model, Date.now() + 10 * 60e3);
-        } else {
-          console.log(`AI model ${model} failed:`, (e.cause && e.cause.code) || e.message);
-        }
-        break; // next model
-      }
-    }
+  const members = juryMembers();
+  if (!members.length) return null;
+  const votes = [];
+  for (let i = 0; i < members.length; i += Math.max(1, JURY_PAR)) {
+    const got = await Promise.all(members.slice(i, i + Math.max(1, JURY_PAR)).map((mb) => askJuror(mb, prompt)));
+    votes.push(...got.filter(Boolean));
   }
-  return null;
+  if (votes.length < Math.min(JURY_MIN, members.length)) return null;
+  return votes.length ? juryVerdict(votes) : null;
 }
 
 // ---------- Analysis pipeline ----------
@@ -1755,9 +1797,11 @@ function pickScore(m, st, minConf = 0) {
   const side = pick.k === 'H' ? st.hp : pick.k === 'A' ? st.ap : null;
   const tired = side && side.restDays != null && side.restDays < 3 ? 0.02 : 0;
   // penalties: model leans a different way than the pick, or model and market are far apart (usually = missing info like injuries)
-  const split = (st.form && argmax(st.form) !== pick.k ? 0.05 : 0) + (st.ai && argmax(st.ai.probs) !== pick.k ? 0.02 : 0);
+  if (JURY_STRICT && juryAgainst(st, pick.k)) return null; // the jury disagrees -> not published
+  const split = (st.form && argmax(st.form) !== pick.k ? 0.05 : 0) + (st.ai && argmax(st.ai.probs) !== pick.k ? (juryAgainst(st, pick.k) ? JURY_VETO : 0.02) : 0);
   const dis = st.disagree != null ? DISAGREE_PENALTY * Math.max(0, st.disagree - 0.05) : 0;
-  return { pick, agreeN, total: srcs.length, score: pick.p + 0.06 * agree + edge - tired - split - dis - injPenalty(st, pick.k) - leaguePen(m) };
+  const jb = juryUnanimous(st, pick.k) ? 0.02 : 0;
+  return { pick, agreeN, total: srcs.length, score: pick.p + 0.06 * agree + edge + jb - tired - split - dis - injPenalty(st, pick.k) - leaguePen(m) };
 }
 const best3Score = (m, st) => pickScore(m, st, BEST3_MIN_CONF);
 
@@ -2060,6 +2104,26 @@ function logComboPick(m, st, tag) {
   savePredLog();
 }
 
+// One-day log: a prediction record is deleted PRED_KEEP_HOURS after kickoff, once its result has been shown.
+// (PRED_KEEP_HOURS=0 keeps everything.) Open records that never settle are dropped after 5 days.
+async function pruneLog() {
+  if (!(PRED_KEEP_HOURS > 0)) return 0;
+  const now = Date.now(), keep = PRED_KEEP_HOURS * 3600e3;
+  const gone = predLog.filter((r) => {
+    const age = now - r.utc;
+    if (age < keep) return false;
+    if (!r.res) return age > 5 * 864e5;
+    return r.notified || !(r.tags && r.tags.length) || age > 2 * keep; // published picks wait for their results message
+  });
+  if (!gone.length) return 0;
+  const ids = gone.map((r) => r.id), drop = new Set(ids);
+  predLog = predLog.filter((r) => !drop.has(r.id));
+  ids.forEach((id) => { predById.delete(id); predDirty.delete(id); });
+  try { await q('DELETE FROM predictions WHERE id = ANY($1::bigint[])', [ids.map(String)]); } catch (e) { console.log('Prediction cleanup failed:', e.message); }
+  console.log(`Prediction log: removed ${ids.length} settled records older than ${PRED_KEEP_HOURS}h (${predLog.length} left)`);
+  return ids.length;
+}
+
 // Settles finished matches. Re-downloads a competition's season at most every 25 min (results lag up to 6h otherwise).
 const seasonFreshAt = new Map();
 async function resolveLog() {
@@ -2340,8 +2404,11 @@ const REF_MILESTONE_N = Number(process.env.REF_MILESTONE_N || 3);     // every N
 const REF_MILESTONE_DAYS = Number(process.env.REF_MILESTONE_DAYS || 7);
 const TEASER_HOUR = Number(process.env.TEASER_HOUR || 9);             // free daily tips are sent from this local hour (user's timezone)
 const STALE_DRIFT = Number(process.env.STALE_DRIFT || 0.1);           // price-move alert when a published pick's odds move this much (10%)
-const SAFE_MIN_P = Number(process.env.SAFE_MIN_P || 0.45); // /safe: minimum win probability per leg
-const SAFE_TARGET_ODDS = Number(process.env.SAFE_TARGET_ODDS || 1.6); // /safe builds the safest slip reaching these combined odds
+const SAFE_MIN_P = Number(process.env.SAFE_MIN_P || 0.60); // /safe: minimum win probability per leg (was 0.45 = lost more than it won)
+const SAFE_TARGET_ODDS = Number(process.env.SAFE_TARGET_ODDS || 1.35); // /safe builds the safest slip reaching these combined odds (lower = fewer legs = fewer losses)
+const SAFE_MIN_ODDS = Number(process.env.SAFE_MIN_ODDS || 1.25);       // /safe: ignore legs priced below this (the margin eats them)
+const SAFE_MIN_EV = Number(process.env.SAFE_MIN_EV || 0);              // /safe: slip must have at least this expected value per unit staked (0 = break-even or better on our own numbers)
+const SAFE_MAX_SPREAD = Number(process.env.SAFE_MAX_SPREAD || 0.15);   // /safe: skip matches where the AI jurors are further apart than this
 const MAX_FOLLOW_DAY = Number(process.env.MAX_FOLLOW_DAY || 30);      // picks a user can follow per day
 const LB_MIN_PICKS = Number(process.env.LB_MIN_PICKS || 5);           // settled followed picks needed to enter the leaderboard
 const VALUE_MIN_EDGE = Number(process.env.VALUE_MIN_EDGE || 0.03);    // model prob must beat the market by this much
@@ -3853,14 +3920,21 @@ async function renderVip(u) {
 // ----- Safe slip (Premium): safest combination of 1-3 picks that reaches the target combined odds -----
 async function renderSafe(u) {
   const pool = byLeague(await accaPool(), u)
-    .filter((x) => x.sc.pick.p >= SAFE_MIN_P && x.sc.pick.odds >= MIN_PICK_ODDS)
+    .filter((x) => {
+      const p = x.sc.pick;
+      if (p.p < SAFE_MIN_P || p.odds < Math.max(MIN_PICK_ODDS, SAFE_MIN_ODDS)) return false;
+      if (p.p * p.odds - 1 < SAFE_MIN_EV) return false;                      // no value at this price
+      if (juryAgainst(x.st, p.k)) return false;                              // the jury backs a different outcome
+      if (x.st.ai && x.st.ai.votes >= JURY_MIN && x.st.ai.spread > SAFE_MAX_SPREAD) return false; // jurors cannot agree
+      return true;
+    })
     .sort((a, b) => b.sc.pick.p - a.sc.pick.p)
     .slice(0, 10);
   let best = null;
   const tryCombo = (legs) => {
     const odds = legs.reduce((a, x) => a * x.sc.pick.odds, 1);
     const prob = legs.reduce((a, x) => a * x.sc.pick.p, 1);
-    if (odds < SAFE_TARGET_ODDS) return;
+    if (odds < SAFE_TARGET_ODDS || prob * odds - 1 < SAFE_MIN_EV) return;
     if (!best || prob > best.prob + 1e-9 || (Math.abs(prob - best.prob) < 1e-9 && legs.length < best.legs.length)) best = { legs, odds, prob };
   };
   for (let i = 0; i < pool.length; i++) {
@@ -3870,8 +3944,8 @@ async function renderSafe(u) {
       for (let k = j + 1; k < pool.length; k++) tryCombo([pool[i], pool[j], pool[k]]);
     }
   }
-  if (!best) return { text: `🛡 <b>Safe ${SAFE_TARGET_ODDS.toFixed(1)}-odds slip</b>\n\nNo safe combination reaches ${SAFE_TARGET_ODDS.toFixed(1)} odds today. Check back later, or try /acca safe.\n\n` + t(u, 'disc'), kb: null };
-  let tx = `🛡 <b>Safe ${SAFE_TARGET_ODDS.toFixed(1)}-odds slip</b>\n<i>The most likely combination of up to 3 picks that still reaches ${SAFE_TARGET_ODDS.toFixed(1)} total odds.</i>\n\n` + FOLLOW_HINT;
+  if (!best) return { text: `🛡 <b>Safe ${SAFE_TARGET_ODDS.toFixed(1)}-odds slip</b>\n\nNo pick passes the safety, value and jury checks today - no bet is the right call. Check back later, or try /acca safe.\n\n` + t(u, 'disc'), kb: null };
+  let tx = `🛡 <b>Safe ${SAFE_TARGET_ODDS.toFixed(2)}-odds slip</b>\n<i>The most likely combination of up to 3 picks that still reaches ${SAFE_TARGET_ODDS.toFixed(1)} total odds.</i>\n\n` + FOLLOW_HINT;
   best.legs.forEach(({ m, sc }, i) => {
     const p = sc.pick;
     tx += `${i + 1}. ${dotOf(p.p)} <b>${esc(m.home)} vs ${esc(m.away)}</b> · ${fmtTime(m.utc)}\n   👉 <b>${esc(p.label)}</b> (${p.sign}) @ ${p.odds.toFixed(2)} · ${pct(p.p)}%\n`;
@@ -4204,6 +4278,7 @@ async function expiryTick() {
 const sign1x2 = { H: '1', D: 'X', A: '2' };
 async function settleTick() {
   const changed = await resolveLog();
+  await pruneLog().catch((e) => console.log('prune failed:', e.message));
   await followTick().catch((e) => console.log('followTick failed:', e.message));
   // 1) watched matches: individual result messages
   const { rows } = await q(`SELECT w.*, u.lang FROM watch w JOIN users u ON u.id = w.user_id WHERE NOT w.res_sent AND w.utc < $1`, [Date.now() - 2 * 3600e3]);
@@ -6271,6 +6346,7 @@ async function main() {
   await initDb();
   await loadFree();
   await loadPredLog();
+  await pruneLog().catch(() => {});
   await loadWeights();
   console.log(`PostgreSQL ready · ${predLog.length} logged predictions · admins: ${ADMIN_IDS.length || 'NONE (set ADMIN_IDS)'} · Paystack: ${PAYSTACK_KEY ? 'on' : 'off'} · Stars: ${STARS_ON ? 'on' : 'off'}`);
   bot.telegram.setMyCommands(PUBLIC_COMMANDS).catch(() => {});
