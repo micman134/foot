@@ -140,10 +140,7 @@ const MIN_BEST3_GAMES = Number(process.env.MIN_BEST3_GAMES || 5);   // both team
 const BEST3_MIN_CONF = Number(process.env.BEST3_MIN_CONF || 0.4);   // minimum blended probability for the pick
 // "Popular" clubs that Best 3 never touches (matched loosely by name). Add more with EXTRA_BIG_CLUBS="Club A,Club B"
 const BIG_CLUBS = [
-  'Manchester City', 'Manchester United', 'Liverpool', 'Arsenal', 'Chelsea', 'Tottenham Hotspur', 'Newcastle United',
-  'Real Madrid', 'Barcelona', 'Atletico Madrid', 'Bayern', 'Dortmund', 'Leverkusen',
-  'Juventus', 'Milan', 'Inter', 'Napoli', 'Roma', 'Paris Saint Germain', 'Marseille',
-  'Ajax', 'PSV', 'Benfica', 'Porto', 'Sporting Portugal', 'Flamengo', 'Palmeiras',
+  'Manchester City',
 ].concat((process.env.EXTRA_BIG_CLUBS || '').split(',').map((x) => x.trim()).filter(Boolean));
 const PAGE_SIZE = 6;
 
