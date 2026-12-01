@@ -128,6 +128,11 @@ const JURY_MIN = Number(process.env.JURY_MIN || 2);            // jury: fewer va
 const JURY_PAR = Number(process.env.JURY_PARALLEL || 2);       // jury: models asked at the same time (free tiers rate-limit)
 const JURY_VETO = Number(process.env.JURY_VETO || 0.08);       // ranking penalty when the jury's top outcome differs from the pick
 const JURY_STRICT = process.env.JURY_STRICT === 'on';          // on = a jury that disagrees with a pick removes it from every list
+const JURY_DEEP = process.env.JURY_DEEP !== 'off';                // on = jurors also get lineups, absentees, weather, pitch, referee, Elo and bookmaker spread
+const JURY_REQUIRE = process.env.JURY_REQUIRE || 'all';          // all = a pick with no jury verdict is not published (only while the jury works at all); off = old behaviour
+const JURY_POOL_TOP = Number(process.env.JURY_POOL_TOP || 40);   // acca / safe / value / goals pools: how many best-looking matches get a full jury before anything is published
+const JURY_WAIT_MS = Number(process.env.JURY_WAIT_SEC || 120) * 1000; // those pools wait at most this long for the jury (it keeps working in the background)
+const JURY_INTEL_MS = Number(process.env.JURY_INTEL_SEC || 20) * 1000; // max wait for that extra data per match (jurors still vote without it)
 const PRED_KEEP_HOURS = Number(process.env.PRED_KEEP_HOURS || 30); // prediction records are deleted this long after kickoff (once shown); 0 = never delete
 const W_AI = Number(process.env.W_AI || 0.05);       // small LLMs scored worst in /stats -> very low weight (was 0.15)
 const AI_MAX_DEV = Number(process.env.AI_MAX_DEV || 0.08); // LLM may move each outcome at most +-8 pts away from the market
@@ -1289,7 +1294,33 @@ async function discoverModels() {
 let discoveryDone = Promise.resolve();
 
 // Did the jury (2+ valid votes) pick a different outcome than the one we are about to publish?
-const juryAgainst = (st, k) => !!(st && st.ai && st.ai.votes >= JURY_MIN && argmax(st.ai.probs) !== k);
+// What the jury thinks of ANY market: 'for' | 'against' | null (no jury, or no opinion on that market)
+const juryStance = (st, k) => {
+  const a = st && st.ai;
+  if (!a || a.votes < JURY_MIN) return null;
+  if (k === 'H' || k === 'D' || k === 'A') return argmax(a.probs) === k ? 'for' : 'against';
+  if (k === '1X' || k === 'X2' || k === '12') return mktP(k, a.probs) >= 0.5 ? 'for' : 'against';
+  if (k === 'GG' || k === 'NG') return a.btts == null ? null : (k === 'GG' ? a.btts >= 0.5 : a.btts < 0.5) ? 'for' : 'against';
+  return null;
+};
+const juryAgainst = (st, k) => juryStance(st, k) === 'against';
+const juryTag = (st) => (st && st.ai && st.ai.votes >= JURY_MIN ? ` · ⚖️ Jury ${st.ai.agreeN}/${st.ai.votes}` : AI_ON ? ' · ⚖️ no jury' : '');
+// A published list keeps only picks that have a jury verdict. If the jury is down for the WHOLE list the list is kept as it is (never an empty list because of an outage).
+function juryGate(list, getSt = (x) => x.st) {
+  if (!AI_ON || JURY_REQUIRE === 'off') return list;
+  const ok = list.filter((x) => { const a = getSt(x) && getSt(x).ai; return a && a.votes >= JURY_MIN; });
+  return ok.length ? ok : list;
+}
+// The best-looking `n` entries ({m, st}) each get a full jury before anything from them is published (waits at most JURY_WAIT_SEC).
+async function juryTop(items, scoreOf, n = JURY_POOL_TOP) {
+  const top = items.slice().sort((a, b) => scoreOf(b) - scoreOf(a)).slice(0, n);
+  if (AI_ON) {
+    const work = pool(top, AI_CONCURRENCY, async (x) => { if (!(x.st && x.st.ai)) x.st = await aiRefine(x.m, x.st).catch(() => x.st); });
+    work.catch(() => {});
+    await Promise.race([work, sleep(JURY_WAIT_MS)]);
+  }
+  return top;
+}
 const juryUnanimous = (st, k) => !!(st && st.ai && st.ai.votes >= 3 && st.ai.agree === 1 && argmax(st.ai.probs) === k);
 // ---------- AI JURY ----------
 // Every free model that is available (all providers that have a key in .env) gets the SAME data and votes independently.
@@ -1331,7 +1362,9 @@ function juryVerdict(votes) {
   const agreeN = v.filter((y) => argmax(y.probs) === top).length;
   const spread = v.length > 1 ? v.reduce((s, y) => s + tvDist(y.probs, out), 0) / v.length : 0;
   const voice = v.find((y) => argmax(y.probs) === top && y.reason) || v[0];
-  return { probs: out, votes: v.length, agreeN, agree: agreeN / v.length, spread, top, reason: voice.reason || '', model: `Jury of ${v.length} (${agreeN}/${v.length} agree)` };
+  const bs = v.map((y) => y.btts).filter((x) => x != null);
+  const btts = bs.length >= 2 ? bs.reduce((x, y) => x + y, 0) / bs.length : null; // jury view on both teams to score
+  return { probs: out, btts, votes: v.length, agreeN, agree: agreeN / v.length, spread, top, reason: voice.reason || '', model: `Jury of ${v.length} (${agreeN}/${v.length} agree)` };
 }
 
 async function askJuror(mb, prompt) {
@@ -1346,7 +1379,7 @@ async function askJuror(mb, prompt) {
           temperature: 0.2,
           ...(/gpt-oss/i.test(mb.model) ? { reasoning_effort: 'low', include_reasoning: false } : {}),
           messages: [
-            { role: 'system', content: 'You are a careful football analyst on a jury of analysts. Base your estimate mainly on the previous matches of both teams given below (recent results, goals scored and conceded, home/away record, opponents faced) and compare it with the bookmaker prices. Do not simply copy the bookmaker: say where you genuinely differ. Use only the data provided. Never invent injuries, lineups or news. Reply with JSON only.' },
+            { role: 'system', content: 'You are a careful football analyst on a jury of analysts. Base your estimate mainly on the previous matches of both teams given below (recent results, goals scored and conceded, home/away record, opponents faced) and compare it with the bookmaker prices. Do not simply copy the bookmaker: say where you genuinely differ. Use only the data provided. Never invent injuries, lineups or news. When confirmed lineups, missing regular starters, absentees, weather, pitch or referee are given, weigh them in proportion: a missing key player or keeper matters more than a missing squad player, and bookmaker prices already reflect much of this news, so move away from the market only when the data clearly supports it. If a lineup is marked as not announced, do not guess it. Reply with JSON only.' },
             { role: 'user', content: prompt },
           ],
         }),
@@ -1365,7 +1398,8 @@ async function askJuror(mb, prompt) {
       const h = Number(o.home), d = Number(o.draw), a = Number(o.away);
       if (![h, d, a].every((x) => Number.isFinite(x) && x >= 0) || h + d + a <= 0) throw new Error('bad numbers');
       const sum = h + d + a;
-      return { probs: { H: h / sum, D: d / sum, A: a / sum }, reason: String(o.reason || '').slice(0, 200), model: mb.model, provider: mb.provider };
+      const bt = o.btts == null || o.btts === '' ? NaN : Number(o.btts);
+      return { probs: { H: h / sum, D: d / sum, A: a / sum }, btts: Number.isFinite(bt) && bt >= 0 && bt <= 100 ? bt / 100 : null, reason: String(o.reason || '').slice(0, 200), model: mb.model, provider: mb.provider };
     } catch (e) {
       const code = (e.cause && e.cause.code) || '';
       if (['EAI_AGAIN', 'ENOTFOUND', 'ECONNREFUSED', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT'].includes(code)) { deadModels.set(mb.id, Date.now() + 5 * 60e3); return null; }
@@ -1383,9 +1417,71 @@ async function askJuror(mb, prompt) {
   return null;
 }
 
+// ---------- Jury intel: extra facts every juror receives (lineups, absentees, weather, pitch, referee, Elo, bookmaker spread) ----------
+const juryStats = { since: Date.now(), calls: 0, withJury: 0, noJury: 0, models: new Map(), log: new Map() };
+const jStat = (mb, ok) => {
+  const k = `${mb.provider}/${mb.model}`;
+  const e = juryStats.models.get(k) || { ok: 0, fail: 0 };
+  e[ok ? 'ok' : 'fail']++;
+  juryStats.models.set(k, e);
+};
+function jLog(m, asked, votes, verdict, intel) {
+  juryStats.calls++;
+  if (verdict && votes.length >= JURY_MIN) juryStats.withJury++; else juryStats.noJury++;
+  juryStats.log.set(m.id, {
+    home: m.home, away: m.away, comp: m.compName, utc: m.utc, at: Date.now(), asked, votes: votes.length,
+    agreeN: verdict ? verdict.agreeN : 0, agree: verdict ? verdict.agree : 0, spread: verdict ? verdict.spread : null, top: verdict ? verdict.top : null,
+    models: votes.map((v) => v.model), intel: intel ? intel.items : [],
+  });
+  while (juryStats.log.size > 400) juryStats.log.delete(juryStats.log.keys().next().value);
+  console.log(`Jury ${m.home} v ${m.away}: ${votes.length}/${asked} votes${verdict ? ` · ${verdict.agreeN}/${verdict.votes} agree · spread ${verdict.spread.toFixed(2)}` : ' · no verdict'} · extra data: ${intel && intel.items.length ? intel.items.join(', ') : 'none'}`);
+}
+function juryIntel(m, st) {
+  return cached('jintel:' + m.id, 20 * 60e3, async () => {
+    const lines = [], items = [];
+    const o = m.odds;
+    if (o && o.best && o.odds) {
+      const bk = (k) => `${o.best[k].toFixed(2)}${o.bestBk && o.bestBk[k] ? ' (' + o.bestBk[k] + ')' : ''}`;
+      const gap = Math.max(...['H', 'D', 'A'].map((k) => o.best[k] / o.odds[k] - 1));
+      lines.push(`Bookmaker spread: ${o.n || '?'} bookmakers; best prices home ${bk('H')}, draw ${bk('D')}, away ${bk('A')}. ${gap > 0.06 ? 'Books disagree noticeably on at least one outcome.' : 'Books are in close agreement.'}`);
+      items.push('bookmaker spread');
+    }
+    if (st && st.form && st.form.elo) {
+      const e = st.form.elo, p = st.form.poisson;
+      lines.push(`Elo ratings: ${m.homeFull} ${e.rH != null ? Math.round(e.rH) : '?'} vs ${m.awayFull} ${e.rA != null ? Math.round(e.rA) : '?'}. Elo rating model alone: home ${pct(e.H)}%, draw ${pct(e.D)}%, away ${pct(e.A)}%.` + (p ? ` Goal (Poisson) model alone: home ${pct(p.H)}%, draw ${pct(p.D)}%, away ${pct(p.A)}%.` : ''));
+      items.push('Elo');
+    }
+    if (st && st.inj) items.push('injuries');
+    const d = await deepFetch(m).catch(() => null);
+    if (d && d.ok) {
+      if (d.venue) {
+        lines.push(`Venue: ${d.venue}${d.city ? ', ' + d.city : ''}${d.grass === false ? ' (artificial turf)' : d.grass === true ? ' (natural grass)' : ''}.`);
+        items.push('venue');
+      }
+      if (d.referee) { lines.push(`Referee: ${d.referee}.`); items.push('referee'); }
+      if (d.wx) {
+        lines.push(`Weather near kickoff in ${d.wx.place}: ${Math.round(d.wx.temp)}°C, rain ${d.wx.rain.toFixed(1)} mm/h, wind ${Math.round(d.wx.wind)} km/h.`);
+        items.push('weather');
+      } else if (d.espnWx) { lines.push(`Weather: ${d.espnWx}.`); items.push('weather'); }
+      const side = (name, x) => {
+        if (!x) return;
+        if (!x.announced) { lines.push(`${name}: starting lineup NOT announced yet.`); return; }
+        const xi = x.xi.map((p) => p.name).join(', ');
+        const miss = (x.missing || []).slice(0, 5).map((p) => `${p.name} (${p.pos || '?'}, ${p.status})`).join('; ');
+        lines.push(`${name} confirmed XI${x.formation ? ' (' + x.formation + ')' : ''}: ${xi}.` + (miss ? ` Regular starters missing from this XI: ${miss}.` : x.core && x.core.length ? ' All regular starters are in the XI.' : ''));
+        items.push('lineup ' + name);
+      };
+      side(m.homeFull, d.H);
+      side(m.awayFull, d.A);
+    }
+    return { text: lines.join('\n'), items };
+  });
+}
+
 async function hfPredict(m, st) {
   if (!AI_ON || Date.now() < aiPausedUntil) return null;
   await discoveryDone;
+  const intel = JURY_DEEP ? await Promise.race([juryIntel(m, st), sleep(JURY_INTEL_MS).then(() => null)]).catch(() => null) : null;
   const line = (name, s) =>
     `${name}: last5 ${s.form} (${s.ppg == null ? 'n/a' : s.ppg.toFixed(1)} pts/game, ${s.gf} scored, ${s.ga} conceded); recent: ${s.recent.join(', ') || 'n/a'}`;
   const gTxt = (g) => `${g.home ? 'home' : 'away'} vs ${g.opp} ${g.gf}-${g.ga} (${fmtDate(g.date)})`;
@@ -1407,18 +1503,20 @@ async function hfPredict(m, st) {
     st.form ? `Statistical goal model expects ${st.form.lh.toFixed(2)}-${st.form.la.toFixed(2)} goals.` : '',
     st.h2h.length ? `Head-to-head this season: ${st.h2h.join('; ')}` : '',
     st.extra || '',
-    'Estimate the probabilities of home win, draw and away win. Respond with ONLY JSON like {"home":45,"draw":28,"away":27,"reason":"max 25 words"}. Percentages must sum to 100.',
+    intel && intel.text ? intel.text : '',
+    'Estimate the probabilities of home win, draw and away win, and separately the probability that both teams score. Respond with ONLY JSON like {"home":45,"draw":28,"away":27,"btts":52,"reason":"max 25 words"}. home+draw+away must sum to 100; btts is its own percentage from 0 to 100.',
   ].filter(Boolean).join('\n');
 
   const members = juryMembers();
-  if (!members.length) return null;
+  if (!members.length) { jLog(m, 0, [], null, intel); return null; }
   const votes = [];
   for (let i = 0; i < members.length; i += Math.max(1, JURY_PAR)) {
-    const got = await Promise.all(members.slice(i, i + Math.max(1, JURY_PAR)).map((mb) => askJuror(mb, prompt)));
+    const got = await Promise.all(members.slice(i, i + Math.max(1, JURY_PAR)).map(async (mb) => { const r = await askJuror(mb, prompt); jStat(mb, !!r); return r; }));
     votes.push(...got.filter(Boolean));
   }
-  if (votes.length < Math.min(JURY_MIN, members.length)) return null;
-  return votes.length ? juryVerdict(votes) : null;
+  const verdict = votes.length >= Math.min(JURY_MIN, members.length) && votes.length ? juryVerdict(votes) : null;
+  jLog(m, members.length, votes, verdict, intel);
+  return verdict;
 }
 
 // ---------- Analysis pipeline ----------
@@ -1621,7 +1719,7 @@ async function computeTop5Raw() {
   const refined = await pool(cands, AI_CONCURRENCY, async (x) => ({ m: x.m, st: await aiRefine(x.m, x.st).catch(() => x.st) }));
   withStats.forEach((x) => logPrediction(x.m, x.st));
   refined.forEach((x) => logPrediction(x.m, x.st));
-  const all = rank(refined).slice(0, 40);
+  const all = juryGate(rank(refined)).slice(0, 40);
   const clean = all.filter((x) => !isPopularMatch(x.m));                    // no big clubs, no national teams
   const top5 = clean.slice(0, 5);
   const used = new Set(top5.map((x) => x.m.id));
@@ -1829,7 +1927,7 @@ async function computeBest3Raw() {
   const refined = await pool(cands, AI_CONCURRENCY, async (x) => ({ m: x.m, thin: x.thin, st: await aiRefine(x.m, x.st).catch(() => x.st) }));
   pool0.forEach((x) => logPrediction(x.m, x.st));
   refined.forEach((x) => logPrediction(x.m, x.st));
-  const list = rank(refined).slice(0, 3);
+  const list = juryGate(rank(refined)).slice(0, 3);
   if (!tagFrozen('best3')) list.forEach((x, i) => { logPrediction(x.m, x.st, 'best3'); if (i === 0) logPrediction(x.m, x.st, 'best1'); });
   return { list, skipped, considered: matches.length };
 }
@@ -1895,9 +1993,9 @@ function pickWon(k, r) {
 const oddsTxt = (p) => (p.fair ? `fair ${p.odds.toFixed(2)}` : `@ ${p.odds.toFixed(2)}`);
 const bestPx = (m, p) => (m.odds && m.odds.best && m.odds.best[p.k]) || p.odds;
 function srcLine(m, st, p) {
-  if (p.k === 'GG' || p.k === 'NG') return `   📊 Goal-model chance ${pct(p.p)}% · no bookmaker price for this market, so the odds shown are fair odds\n`;
+  if (p.k === 'GG' || p.k === 'NG') return `   📊 Goal-model chance ${pct(p.p)}% · no bookmaker price for this market, so the odds shown are fair odds${st.ai && st.ai.btts != null ? ` · jury ${pct(st.ai.btts)}% both score` : ''}${juryTag(st)}\n`;
   const v = (src) => pct(mktP(p.k, src));
-  return `   📊 Market ${v(m.odds.probs)}%` + (st.form ? ` · Form ${v(st.form)}%` : '') + (st.form && st.form.elo ? ` · Elo ${v(st.form.elo)}%` : '') + (st.ai ? ` · AI ${v(st.ai.probs)}%` : '') + '\n';
+  return `   📊 Market ${v(m.odds.probs)}%` + (st.form ? ` · Form ${v(st.form)}%` : '') + (st.form && st.form.elo ? ` · Elo ${v(st.form.elo)}%` : '') + (st.ai ? ` · AI ${v(st.ai.probs)}%` : '') + juryTag(st) + '\n';
 }
 
 // Same scoring idea as pickScore, but for the market chosen by marketPick
@@ -1916,7 +2014,8 @@ function comboScore(m, st, minConf = 0, allow = null) {
   const edge = Math.max(-0.04, Math.min(0.04, pick.p - ref));
   const side = pick.k === 'H' || pick.k === '1X' ? st.hp : pick.k === 'A' || pick.k === 'X2' ? st.ap : null;
   const tired = side && side.restDays != null && side.restDays < 3 ? 0.02 : 0;
-  const split = goals ? 0 : (st.form && !supports(st.form) ? 0.05 : 0) + (st.ai && !supports(st.ai.probs) ? 0.02 : 0);
+  if (JURY_STRICT && juryAgainst(st, pick.k)) return null; // the jury disagrees -> not published
+  const split = (goals ? 0 : (st.form && !supports(st.form) ? 0.05 : 0) + (st.ai && !supports(st.ai.probs) ? 0.02 : 0)) + (juryAgainst(st, pick.k) ? Math.max(0, JURY_VETO - (goals ? 0 : 0.02)) : 0);
   const dis = st.disagree != null ? DISAGREE_PENALTY * Math.max(0, st.disagree - 0.05) : 0;
   return { pick, agreeN, total: srcs.length, score: pick.p + 0.06 * agree + edge - tired - split - dis - injPenalty(st, pick.k) - leaguePen(m) };
 }
@@ -1949,7 +2048,7 @@ async function computeSmartRaw() {
   const refined = await pool(cands, AI_CONCURRENCY, async (x) => ({ m: x.m, st: await aiRefine(x.m, x.st).catch(() => x.st) }));
   withStats.forEach((x) => logPrediction(x.m, x.st));
   refined.forEach((x) => logPrediction(x.m, x.st));
-  const top = rank(refined).slice(0, 10);
+  const top = juryGate(rank(refined)).slice(0, 10);
   if (!tagFrozen('smart5')) top.forEach((x, i) => logComboPick(x.m, x.st, i < 5 ? 'smart5' : 'smart10'));
   return top;
 }
@@ -1977,7 +2076,7 @@ async function computeSmart3Raw() {
   const refined = await pool(cands, AI_CONCURRENCY, async (x) => ({ m: x.m, thin: x.thin, st: await aiRefine(x.m, x.st).catch(() => x.st) }));
   pool0.forEach((x) => logPrediction(x.m, x.st));
   refined.forEach((x) => logPrediction(x.m, x.st));
-  const list = rank(refined).slice(0, 3);
+  const list = juryGate(rank(refined)).slice(0, 3);
   if (!tagFrozen('smart3')) list.forEach((x) => logComboPick(x.m, x.st, 'smart3'));
   return { list, skipped, considered: matches.length };
 }
@@ -2014,7 +2113,7 @@ async function computeWeekRaw() {
     const refined = await pool([...preMap.values()], AI_CONCURRENCY, async (x) => ({ m: x.m, st: await aiRefine(x.m, x.st).catch(() => x.st) }));
     withStats.forEach((x) => logPrediction(x.m, x.st));
     refined.forEach((x) => logPrediction(x.m, x.st));
-    const cands = rank(refined, WEEK_FLOOR);
+    const cands = juryGate(rank(refined, WEEK_FLOOR));
     if (!tagFrozen('week', date)) cands.filter((x) => x.sc.pick.p > WEEK_MIN_P).slice(0, WEEK_PER_DAY).forEach((x) => logComboPick(x.m, x.st, 'week')); // the default view is what the 'week' stat tracks
     days.push({ d, date, considered: ms.length, cands });
   }
@@ -3078,7 +3177,7 @@ async function renderBest3(u, { full = true, only1 = false } = {}) {
     const k = p.k;
     tx += `${medal[i] || i + 1 + '.'} <b>${esc(m.home)} vs ${esc(m.away)}</b>\n   🕒 ${fmtTime(m.utc)} · ${esc(m.compName)}\n`;
     tx += `   👉 <b>${esc(p.label)}</b> (${p.sign}) @ ${p.odds.toFixed(2)}${bestPriceTxt(m, k)} · ${dotOf(p.p)} ${pct(p.p)}% confidence · ${sc.agreeN}/${sc.total} sources agree\n`;
-    tx += `   📊 Market ${pct(m.odds.probs[k])}%` + (st.form ? ` · Form model ${pct(st.form[k])}%` : '') + (st.ai ? ` · AI ${pct(st.ai.probs[k])}%` : '') + '\n';
+    tx += `   📊 Market ${pct(m.odds.probs[k])}%` + (st.form ? ` · Form model ${pct(st.form[k])}%` : '') + (st.ai ? ` · AI ${pct(st.ai.probs[k])}%` : '') + juryTag(st) + '\n';
     const tl = (name, pr) =>
       `${esc(name)} #${pr.rank || '?'}` + (pr.venue.n ? ` (${f1(pr.venue.ppg)} pts/g ${pr === st.hp ? 'home' : 'away'}, ${f1(pr.venue.gf)}-${f1(pr.venue.ga)} goals/g)` : '');
     if (st.hp.rank || st.ap.rank || st.hp.venue.n || st.ap.venue.n) tx += `   📈 ${tl(m.home, st.hp)} | ${tl(m.away, st.ap)}\n`;
@@ -3237,9 +3336,10 @@ function computeValue() {
     const now = Date.now();
     const matches = (await getMatchesToday()).filter((m) => m.odds && m.odds.best && m.utc > now);
     const out = [];
-    for (const m of matches) {
-      const st = bestKnown(m, await deepAnalysis(m));
-      if (!st.final) continue;
+    const pre = [];
+    for (const m of matches) { const st = bestKnown(m, await deepAnalysis(m)); if (st.final) pre.push({ m, st }); }
+    const evOf = (x) => Math.max(...['H', 'D', 'A'].map((k) => (x.m.odds.best[k] ? x.st.final[k] * x.m.odds.best[k] - 1 : -1)));
+    for (const { m, st } of await juryTop(pre, evOf)) {
       let best = null;
       for (const k of ['H', 'D', 'A']) {
         const o = m.odds.best[k], p = st.final[k];
@@ -3250,7 +3350,7 @@ function computeValue() {
       }
       if (best) out.push({ m, st, ...best });
     }
-    return out.sort((a, b) => b.ev - a.ev).slice(0, 8);
+    return juryGate(out.sort((a, b) => b.ev - a.ev)).slice(0, 8);
   });
 }
 async function renderValue(u) {
@@ -3272,13 +3372,19 @@ async function accaPool() {
   await refineAll().catch(() => {});
   const now = Date.now();
   const matches = (await getMatchesToday()).filter((m) => m.odds && m.utc > now);
-  const out = [];
+  const pre = [];
   for (const m of matches) {
     const st = bestKnown(m, await deepAnalysis(m));
     const sc = st.final ? pickScore(m, st) : null;
-    if (sc) out.push({ m, st, sc });
+    if (sc) pre.push({ m, st, sc });
   }
-  return out;
+  const top = await juryTop(pre, (x) => x.sc.score); // every leg that can reach an acca / safe / best-odds slip gets a full jury first
+  const out = [];
+  for (const x of top) {
+    const sc = x.st.final ? pickScore(x.m, x.st) : null; // scored again now that the jury has voted
+    if (sc) out.push({ m: x.m, st: x.st, sc });
+  }
+  return juryGate(out);
 }
 async function renderAcca(u, mode = 'balanced', legsN = 3) {
   mode = ['safe', 'balanced', 'risky'].includes(mode) ? mode : 'balanced';
@@ -3317,7 +3423,8 @@ async function analysedToday() {
     const st = bestKnown(m, await deepAnalysis(m));
     if (st.final) out.push({ m, st });
   }
-  return out;
+  const strength = (x) => Math.max(x.st.final.H, x.st.final.D, x.st.final.A, x.st.mk ? Math.max(x.st.mk.btts, 1 - x.st.mk.btts, x.st.mk.over25, 1 - x.st.mk.over25) : 0);
+  return juryGate(await juryTop(out, strength));
 }
 const fair = (p) => (p > 0 ? (1 / p).toFixed(2) : 'n/a');
 async function renderGoals(u) {
@@ -3577,7 +3684,8 @@ async function renderMarketBoard(u, cat) {
 
 // Every market for ONE match
 async function renderAllMarkets(m, u) {
-  const st = bestKnown(m, await deepAnalysis(m));
+  const d0 = await deepAnalysis(m);
+  const st = await Promise.race([aiRefine(m, d0), sleep(JURY_WAIT_MS).then(() => d0)]).catch(() => d0);
   const b = buildMarkets(m, st);
   const gx = await ensureGoalOdds(m).catch(() => null);
   let tx = `📋 <b>All markets</b>\n<b>${esc(m.home)} vs ${esc(m.away)}</b>\n🏆 ${esc(m.compName)} · 🕒 ${fmtDate(m.utc)} ${fmtTime(m.utc)}\n`;
@@ -3880,7 +3988,7 @@ async function renderBest10Pro(u) {
     const p = sc.pick, k = p.k;
     tx += `${i + 1}. ${dotOf(p.p)} <b>${esc(m.home)} vs ${esc(m.away)}</b>\n   🕒 ${fmtTime(m.utc)} · ${esc(m.compName)}\n`;
     tx += `   👉 <b>${esc(p.label)}</b> (${p.sign}) @ ${p.odds.toFixed(2)}${bestPriceTxt(m, k)} · ${pct(p.p)}% · ${sc.agreeN}/${sc.total} sources agree\n`;
-    tx += `   📊 Market ${pct(m.odds.probs[k])}%` + (st.form ? ` · Form ${pct(st.form[k])}%` : '') + (st.ai ? ` · AI ${pct(st.ai.probs[k])}%` : '') + '\n';
+    tx += `   📊 Market ${pct(m.odds.probs[k])}%` + (st.form ? ` · Form ${pct(st.form[k])}%` : '') + (st.ai ? ` · AI ${pct(st.ai.probs[k])}%` : '') + juryTag(st) + '\n';
     if (st.mk && st.form) tx += `   ⚽ Expected ${st.form.lh.toFixed(1)}–${st.form.la.toFixed(1)} · likeliest ${st.mk.score} · O2.5 ${pct(st.mk.over25)}% · BTTS ${pct(st.mk.btts)}%\n`;
     const r = reasonOf(m, st);
     if (r) tx += `   <i>${esc(r)}</i>\n`;
@@ -3908,7 +4016,7 @@ async function renderVip(u) {
     const p = sc.pick, k = p.k;
     tx += `${i + 1}. ${dotOf(p.p)} <b>${esc(m.home)} vs ${esc(m.away)}</b>\n   🕒 ${fmtTime(m.utc)} · ${esc(m.compName)}\n`;
     tx += `   🏆 <b>${esc(p.label)}</b> @ ${p.odds.toFixed(2)}${bestPriceTxt(m, k)} · <b>${pct(p.p)}%</b> win probability\n`;
-    tx += `   📊 Market ${pct(m.odds.probs[k])}%` + (st.form ? ` · Form ${pct(st.form[k])}%` : '') + (st.ai ? ` · AI ${pct(st.ai.probs[k])}%` : '') + ` · ${sc.agreeN}/${sc.total} sources agree\n`;
+    tx += `   📊 Market ${pct(m.odds.probs[k])}%` + (st.form ? ` · Form ${pct(st.form[k])}%` : '') + (st.ai ? ` · AI ${pct(st.ai.probs[k])}%` : '') + juryTag(st) + ` · ${sc.agreeN}/${sc.total} sources agree\n`;
     const r = reasonOf(m, st);
     if (r) tx += `   <i>${esc(r)}</i>\n`;
     tx += stakeTxt(u, p.p, m.odds.best ? m.odds.best[k] : p.odds) + '\n';
@@ -5378,6 +5486,39 @@ bot.command('fixtures', adminOnly(async (ctx) => {
   const all = await getMatchesToday().catch((e) => { extraDiag.firstErr = extraDiag.firstErr || e.message; return []; });
   const ex = all.filter((m) => m.extra).length;
   return reply(ctx, `🔧 <b>Fixture sources</b> (${localDate(new Date())})\nfootball-data: <b>${all.length - ex}</b>\nESPN: <b>${extraDiag.espnCount}</b> (${extraDiag.espnOk}/${extraDiag.espnLeagues} leagues answered, ${extraDiag.espnMissing} unknown slugs${extraDiag.firstErr ? ' · first error: ' + esc(extraDiag.firstErr) : ''})\nTheSportsDB: <b>${extraDiag.sdbCount}</b>${extraDiag.sdbErr ? ' · error: ' + esc(extraDiag.sdbErr) : ''}\nOdds API events: <b>${extraDiag.oxCount}</b>${extraDiag.oxErr ? ' · error: ' + esc(extraDiag.oxErr) : ''}\nShown in /today: <b>${all.length}</b> (${extraDiag.withOdds} extras with odds)`);
+}));
+bot.command('jury', adminOnly((ctx) => {
+  const d = localDate(new Date());
+  const lists = [
+    ['Top 5', (cache.get('top5:' + d) || {}).val, (v) => v.top5],
+    ['Best 10', (cache.get('top5:' + d) || {}).val, (v) => v.best10],
+    ['Best 3', (cache.get('best3:' + d) || {}).val, (v) => v.list],
+    ['Smart 3', (cache.get('smart3:' + d) || {}).val, (v) => v.list],
+  ];
+  const jline = (x) => {
+    const e = juryStats.log.get(x.m.id), a = x.st && x.st.ai;
+    if (a) return `✅ ${a.votes}${e ? '/' + e.asked : ''} jurors · ${a.agreeN}/${a.votes} agree · spread ${a.spread.toFixed(2)}`;
+    return e ? `⚠️ no jury (${e.votes}/${e.asked} answered, need ${JURY_MIN})` : '⚠️ no jury (match never reached the AI step)';
+  };
+  let tx = `⚖️ <b>AI jury</b> — ${AI_ON ? 'on' : 'OFF'} · size ${JURY_SIZE} · min ${JURY_MIN} · parallel ${JURY_PAR} · strict ${JURY_STRICT ? 'on' : 'off'} · extra data ${JURY_DEEP ? 'on' : 'off'} · require jury ${JURY_REQUIRE}\n`;
+  tx += `Since start: ${juryStats.calls} matches asked · ${juryStats.withJury} got a jury · ${juryStats.noJury} did not\n\n`;
+  let any = false;
+  for (const [name, v, pick] of lists) {
+    if (!v) continue;
+    const list = pick(v) || [];
+    if (!list.length) continue;
+    any = true;
+    const withJ = list.filter((x) => x.st && x.st.ai && x.st.ai.votes >= JURY_MIN).length;
+    tx += `<b>${name}</b>: ${withJ}/${list.length} picks had a jury\n`;
+    list.forEach((x) => { const e = juryStats.log.get(x.m.id); tx += `• ${esc(x.m.home)} v ${esc(x.m.away)} — ${jline(x)}${e && e.intel.length ? '\n   <i>data: ' + esc(e.intel.join(', ')) + '</i>' : ''}\n`; });
+    tx += '\n';
+  }
+  if (!any) tx += 'No pick list is built yet today (open /top5 or /best3 first).\n\n';
+  const ms = [...juryStats.models.entries()];
+  if (ms.length) tx += '<b>Jurors</b>\n' + ms.map(([k, e]) => `${e.fail > e.ok ? '❌' : '✅'} ${esc(k)}: ${e.ok} ok · ${e.fail} failed`).join('\n') + '\n';
+  const dead = [...deadModels.entries()].filter(([, t]) => t > Date.now());
+  if (dead.length) tx += '\n⏸ Paused: ' + dead.map(([k, t]) => `${esc(k.split('|').pop())} (${Math.ceil((t - Date.now()) / 60e3)} min)`).join(', ');
+  return reply(ctx, tx);
 }));
 bot.command('credits', adminOnly((ctx) => {
   if (!oddsPool.length) return reply(ctx, '🎟 No Odds API key is set (ODDS_API_KEY).');
