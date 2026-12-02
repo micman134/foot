@@ -109,6 +109,7 @@ const HCP_N = Math.max(1, Number(process.env.HCP_N || 5));                      
 const HCP_FAV_MAX_GOALS = Number(process.env.HCP_FAV_MAX_GOALS || 3);                   // the favourite must NOT have scored MORE than this in any of those matches
 const HCP_MIN_GAP = Number(process.env.HCP_MIN_GAP || 0.03);                            // favourite must lead the other side by this much probability (no clear favourite = skipped)
 const HCP_MIN_P = Number(process.env.HCP_MIN_P || 0);                                   // optional: minimum model chance for the handicap to be listed
+const HCP_MIN_ODDS = Number(process.env.HCP_MIN_ODDS || 1.3);                          // the underdog's bookmaker odds must be MORE than this (matches with no bookmaker odds are skipped)
 const HCP_COUNT = Number(process.env.HCP_COUNT || 8);                                   // matches shown by /handicap
 const HCP_H2H_MAX = Number(process.env.HCP_H2H_MAX || 25);                              // head-to-head look-ups per run (football-data allows 10 requests/minute)
 const HCP_TIE_WINS = /^(on|1|true|yes)$/i.test(String(process.env.HCP_TIE_WINS || 'off')); // on = a favourite win by exactly HCP_LINE goals ("handicap draw") still counts as a win
@@ -6490,7 +6491,8 @@ bot.command('webhook', adminOnly(async (ctx) => {
 //   2) it has not scored more than 3 goals in any of the last 5 head-to-head meetings of these two teams
 // Matches with fewer than 5 matches / 5 meetings on record are skipped (the rule cannot be proven).
 // Settlement (3-way): underdog wins the bet when it loses by 2 or fewer (or draws / wins). A favourite win by exactly 3 = "handicap draw" (counts as lost unless HCP_TIE_WINS=on); 4+ = lost.
-// ENV (all optional): HCP_LINE=3  HCP_N=5  HCP_FAV_MAX_GOALS=3  HCP_MIN_GAP=0.03  HCP_MIN_P=0  HCP_COUNT=8  HCP_H2H_MAX=25  HCP_TIE_WINS=off
+// Underdog's bookmaker odds must be more than HCP_MIN_ODDS (1.30).
+// ENV (all optional): HCP_MIN_ODDS=1.3  HCP_LINE=3  HCP_N=5  HCP_FAV_MAX_GOALS=3  HCP_MIN_GAP=0.03  HCP_MIN_P=0  HCP_COUNT=8  HCP_H2H_MAX=25  HCP_TIE_WINS=off
 async function hcpH2H(m, st) { // newest first, oriented to this fixture: h = goals of m.home's team, a = goals of m.away's team
   if (!m.extra) {
     try {
@@ -6521,10 +6523,12 @@ async function hcpPool() {
         const f = st && st.final;
         if (!f || Math.abs(f.H - f.A) < HCP_MIN_GAP) return null;
         const fav = f.H > f.A ? 'H' : 'A';
+        const dogOdds = m.odds && m.odds.odds ? m.odds.odds[fav === 'H' ? 'A' : 'H'] : null;
+        if (!(dogOdds > HCP_MIN_ODDS)) return null;
         const hist = (fav === 'H' ? st.histH : st.histA) || [];
         const r1 = hcpRule(hist.map((g) => g.gf)); // rule 1: favourite's own last N matches
         if (!r1.ok) return null;
-        return { m, st, fav, r1, gap: Math.abs(f.H - f.A) };
+        return { m, st, fav, r1, dogOdds, gap: Math.abs(f.H - f.A) };
       } catch (e) { return null; }
     });
     const cands = base.filter(Boolean).sort((a, b) => b.gap - a.gap).slice(0, HCP_H2H_MAX);
@@ -6570,7 +6574,7 @@ async function renderHandicap(u) {
   shown.forEach((z, i) => {
     const { m } = z, favName = z.fav === 'H' ? m.home : m.away;
     tx += `${i + 1}. ${dotOf(z.p)} <b>${esc(m.home)} vs ${esc(m.away)}</b>\n   🕒 ${fmtTime(m.utc)} · ${esc(m.compName)}\n`;
-    tx += `   👉 <b>${esc(z.label)}</b> — favourite: ${esc(favName)}\n`;
+    tx += `   👉 <b>${esc(z.label)}</b> — favourite: ${esc(favName)} · underdog odds ${z.dogOdds.toFixed(2)}\n`;
     tx += `   📊 Handicap wins ${pct(z.pWin)}% · fair ${fair(z.pWin)}` + (z.pTie >= 0.01 ? ` · exact ${L}-goal win by favourite ${pct(z.pTie)}%` : '') + '\n';
     tx += `   ✅ ${esc(favName)} goals, last ${HCP_N} matches: ${z.r1.last.join(' · ')}\n`;
     tx += `   ✅ ${esc(favName)} goals, last ${HCP_N} head-to-heads: ${z.r2.last.join(' · ')}\n\n`;
