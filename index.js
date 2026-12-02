@@ -104,6 +104,14 @@ const SEASON_CACHE_MS = 6 * 60 * 60 * 1000;
 const COMBO_DC = process.env.COMBO_DC !== 'off';                         // /smart picks: allow double chance 1X / X2 / 12
 const COMBO_GOALS = process.env.COMBO_GOALS !== 'off';                   // /smart picks: allow GG / NG
 const COMBO_MIN_ODDS = Number(process.env.COMBO_MIN_ODDS || 1.15);       // minimum FAIR odds for a 1X / X2 / 12 / GG / NG pick (raise to 1.25+ to skip very short prices)
+const HCP_LINE = Math.max(1, Math.round(Number(process.env.HCP_LINE || 3)));            // special handicap line: the UNDERDOG starts with +HCP_LINE goals (3-way / European, not Asian)
+const HCP_N = Math.max(1, Number(process.env.HCP_N || 5));                              // last N matches AND last N head-to-heads that must satisfy the rule
+const HCP_FAV_MAX_GOALS = Number(process.env.HCP_FAV_MAX_GOALS || 3);                   // the favourite must NOT have scored MORE than this in any of those matches
+const HCP_MIN_GAP = Number(process.env.HCP_MIN_GAP || 0.03);                            // favourite must lead the other side by this much probability (no clear favourite = skipped)
+const HCP_MIN_P = Number(process.env.HCP_MIN_P || 0);                                   // optional: minimum model chance for the handicap to be listed
+const HCP_COUNT = Number(process.env.HCP_COUNT || 8);                                   // matches shown by /handicap
+const HCP_H2H_MAX = Number(process.env.HCP_H2H_MAX || 25);                              // head-to-head look-ups per run (football-data allows 10 requests/minute)
+const HCP_TIE_WINS = /^(on|1|true|yes)$/i.test(String(process.env.HCP_TIE_WINS || 'off')); // on = a favourite win by exactly HCP_LINE goals ("handicap draw") still counts as a win
 const COMBO_MARGIN = Number(process.env.COMBO_MARGIN || 0.06);           // bookmaker margin assumed when a followed smart pick is scored
 const WEEK_FLOOR = Number(process.env.WEEK_FLOOR || 0.55);               // /week: lowest chance a user may choose in the options (candidate pool is built from this)
 const W_ELO = Number(process.env.W_ELO || 0.25);                         // share of the Elo model inside the 1X2 "form" signal
@@ -1988,6 +1996,13 @@ function pickWon(k, r) {
     const both = Number(mt[1]) > 0 && Number(mt[2]) > 0;
     return k === 'GG' ? both : !both;
   }
+  const hc = /^HC(\d+)([HA])$/.exec(k); // special +N handicap on the underdog (HC3H = home side starts +3, HC3A = away side starts +3)
+  if (hc) {
+    const mt = /^(\d+)-(\d+)$/.exec(r.score || '');
+    if (!mt) return null;
+    const d = hc[2] === 'H' ? Number(mt[1]) + Number(hc[1]) - Number(mt[2]) : Number(mt[2]) + Number(hc[1]) - Number(mt[1]);
+    return d > 0 || (HCP_TIE_WINS && d === 0);
+  }
   return null;
 }
 const oddsTxt = (p) => (p.fair ? `fair ${p.odds.toFixed(2)}` : `@ ${p.odds.toFixed(2)}`);
@@ -2407,6 +2422,7 @@ const SECTIONS = [
   ['best1', '🥇 Best 1', false], ['vip', '👑 VIP Special', false],
   ['smart10', '🎯 Smart 10', true], ['smart5', '🎯 Smart 5', true], ['smart3', '🎯 Smart 3', true], ['week', '📅 7-Day picks', true],
   ['bestodds', '📈 Best-odds picks', false],
+  ['handicap', '🧱 +' + HCP_LINE + ' Handicap', true],
 ];
 const SECTION_LABEL = Object.fromEntries(SECTIONS.map(([k, l]) => [k, l]));
 function sectionRows(tag, days = 0) {
@@ -2414,9 +2430,11 @@ function sectionRows(tag, days = 0) {
   const since = days ? Date.now() - days * 864e5 : 0;
   const o = { n: 0, won: 0, pending: 0, priced: 0, profit: 0, conf: 0 };
   for (const r of predLog) {
-    if (!r.tags || !r.tags.includes(tag) || r.utc < since) continue;
+    if (r.utc < since) continue;
+    if (tag !== 'handicap' && (!r.tags || !r.tags.includes(tag))) continue;
     let k, p, odds;
-    if (combo) { if (!r.cpick) continue; k = r.cpick; p = r.cp; odds = r.codds; }
+    if (tag === 'handicap') { if (!r.hcp) continue; k = r.hcp.k; p = r.hcp.p; odds = r.hcp.odds; }
+    else if (combo) { if (!r.cpick) continue; k = r.cpick; p = r.cp; odds = r.codds; }
     else { if (!r.final) continue; k = r.pubPick || argmax(r.final); p = r.final[k]; odds = r.pubOdds ? r.pubOdds[k] : r.odds ? r.odds[k] : null; }
     if (!r.res) { o.pending++; continue; }
     const w = combo ? pickWon(k, r) : k === r.res;
@@ -2610,7 +2628,7 @@ const CMD_LIST =
   '<b>📋 All commands</b>\n' +
   '\n🔥 <b>Picks</b>\n/picks · /best10 · /top5 · /best3 · /best1 · /best10pro · /potw · /vip · /week\n/bestodds · /deep [team] · /oddscheck\n/smart10 · /smart5 · /smart3\n/week [days] [per day] [min %] [dc|win|goals]\n' +
   '\n⚽ <b>Matches</b>\n/today · /live · /table · /predict · /matches\n' +
-  '\n📈 <b>Markets</b> <i>(Premium)</i>\n/markets · /value · /goals · /dc · /scores\n/result · /htft · /combos · /handicaps · /market\n' +
+  '\n📈 <b>Markets</b> <i>(Premium)</i>\n/markets · /value · /goals · /dc · /scores\n/result · /htft · /combos · /handicaps · /market\n/handicap (special +3, non-Asian)\n' +
   '\n🎯 <b>Accumulators</b> <i>(Premium)</i>\n/accas · /acca · /safe · /weekend\n' +
   '\n👤 <b>My zone</b>\n/myzone · /myrecord · /leaders · /watchlist · /subscribe · /stake\n/refer · /redeem · /account · /settings · /lang\n' +
   '\n📊 <b>Track record</b>\n/stats · /history · /calibration · /sections\n' +
@@ -2715,7 +2733,7 @@ const hasPremium = (u) => isAdminId(u.id) || (u.plan_until && new Date(u.plan_un
 const FEATURES = {
   top5: '🏆 Top 5', best3: '💎 Best 3', best1: '🥇 Best 1', best10pro: '🔟⭐ Best 10 Pro', potw: '🌟 Pick of the Week',
   weekend: '🏖 Weekend special', vip: '👑 VIP Special', week: '📅 7-Day picks', smart5: '🎯 Smart 5', smart3: '🎯 Smart 3', value: '📈 Value bets',
-  bestodds: '📈 Best-odds picks', deep: '🔬 Deep analysis', goals: '⚽ Goals markets', dc: '🛡 Double chance', safe: '🛡 Safe slip', scores: '🎯 Correct score', acca: '🎯 Accumulators',
+  bestodds: '📈 Best-odds picks', handicap: '🧱 +' + HCP_LINE + ' Handicap', deep: '🔬 Deep analysis', goals: '⚽ Goals markets', dc: '🛡 Double chance', safe: '🛡 Safe slip', scores: '🎯 Correct score', acca: '🎯 Accumulators',
   markets: '📋 All markets', watchlist: '⭐ Watchlist', daily: '🔔 Daily picks push', analysis: '🔍 Unlimited analyses',
 };
 const FREE_FEATURES = new Set();
@@ -2730,11 +2748,11 @@ async function loadFree() {
 const saveFree = () => q(`INSERT INTO settings (key, value) VALUES ('free_features', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, [JSON.stringify([...FREE_FEATURES])]);
 const CMD_FEATURE = {
   top5: 'top5', best3: 'best3', best1: 'best1', best10pro: 'best10pro', potw: 'potw', weekend: 'weekend', week: 'week', weekly: 'week', safe: 'safe', scores: 'scores', vip: 'vip',
-  smart5: 'smart5', smart3: 'smart3', bestodds: 'bestodds', deep: 'deep', value: 'value', goals: 'goals', dc: 'dc', acca: 'acca', watchlist: 'watchlist', subscribe: 'daily',
+  smart5: 'smart5', smart3: 'smart3', bestodds: 'bestodds', handicap: 'handicap', handicap3: 'handicap', hcp3: 'handicap', deep: 'deep', value: 'value', goals: 'goals', dc: 'dc', acca: 'acca', watchlist: 'watchlist', subscribe: 'daily',
   result: 'markets', htft: 'markets', combos: 'markets', handicaps: 'markets', market: 'markets', predict: 'analysis',
 };
 const CB_FEATURE = [
-  [/^(top5|best3|best1|best10pro|potw|weekend|week|safe|scores|vip|smart5|smart3|bestodds|deep|value|goals|dc)$/, (m) => m[1]],
+  [/^(top5|best3|best1|best10pro|potw|weekend|week|safe|scores|vip|smart5|smart3|bestodds|handicap|deep|value|goals|dc)$/, (m) => m[1]],
   [/^dp:\d+$/, 'deep'],
   [/^acca(:|$)/, 'acca'], [/^wk(set)?:/, 'week'], [/^(mk:|am:|mkhelp)/, 'markets'], [/^w:/, 'watchlist'], [/^set:sub$/, 'daily'], [/^m:\d+:\d+$/, 'analysis'],
 ];
@@ -4223,6 +4241,7 @@ function hubView(name, u) {
         [LBTN(u, '⚽ Goals', 'mk:goals'), LBTN(u, '⏱ HT/FT', 'mk:htft')],
         [LBTN(u, '🧩 Combos', 'mk:combo'), LBTN(u, '📐 Handicaps', 'mk:hcp')],
         [LBTN(u, '🛡 Double chance', 'dc'), LBTN(u, '🎯 Correct score', 'scores')],
+        [LBTN(u, '🧱 +' + HCP_LINE + ' Handicap', 'handicap')],
         [LBTN(u, '📋 Any match', 'mkhelp'), LBTN(u, '⚽ O/U 2.5 &amp; BTTS', 'goals')],
         back,
       ]),
@@ -4901,9 +4920,9 @@ const RATE_ON = process.env.RATE_LIMIT !== 'off';
 const RATE_CAP = Number(process.env.RATE_BUCKET || 20);                       // burst size (tokens)
 const RATE_REFILL = Number(process.env.RATE_REFILL_PER_MIN || 20) / 60e3;     // tokens per millisecond
 const RATE_HEAVY = Number(process.env.RATE_HEAVY_COST || 4);
-const HEAVY_CMD = new Set(['top5', 'best3', 'best1', 'best10', 'best10pro', 'vip', 'week', 'weekly', 'smart', 'smart10', 'smart5', 'smart3', 'value', 'goals', 'dc', 'scores', 'safe', 'weekend', 'acca', 'predict', 'market', 'result', 'htft', 'combos', 'handicaps', 'live', 'stats', 'potw', 'calibration', 'sections', 'sectionstats']);
+const HEAVY_CMD = new Set(['top5', 'best3', 'best1', 'best10', 'best10pro', 'vip', 'week', 'weekly', 'smart', 'smart10', 'smart5', 'smart3', 'value', 'goals', 'dc', 'scores', 'safe', 'weekend', 'acca', 'predict', 'market', 'result', 'htft', 'combos', 'handicaps', 'handicap', 'handicap3', 'hcp3', 'live', 'stats', 'potw', 'calibration', 'sections', 'sectionstats']);
 const HEAVY_TXT = new Set(['🏆 Top 5', '🔟 Best 10', '💎 Best 3', '📈 Value', '🎯 Acca', '🔴 Live']);
-const HEAVY_CB = /^(top5|best3|best1|best10|best10pro|vip|week|smart\d+|value|goals|dc|scores|safe|weekend|potw|live|sec|trk)$|^(wk:|wkset:|acca:|mk:|am:|m:\d|h2h:)/;
+const HEAVY_CB = /^(top5|best3|best1|best10|best10pro|vip|week|smart\d+|value|goals|dc|scores|safe|weekend|potw|handicap|live|sec|trk)$|^(wk:|wkset:|acca:|mk:|am:|m:\d|h2h:)/;
 const rateBuckets = new Map();
 function rateCost(ctx) {
   const txt = ctx.message && ctx.message.text;
@@ -5198,7 +5217,7 @@ bot.action(/^wkset:(\d):(\d):(\d+):([adwg])$/, async (ctx) => {
 });
 bot.command(['sections', 'sectionstats'], detach(secH));
 bot.action('sec', async (ctx) => { await ctx.answerCbQuery().catch(() => {}); secH(ctx).catch(console.error); });
-bot.action(/^fc:(\d+)(?::(H|A|1X|X2|12|GG|NG))?$/, async (ctx) => { // follow a Smart / 7-Day pick (settled on its own market: 1X, X2, 12, GG, NG ...)
+bot.action(/^fc:(\d+)(?::(H|A|1X|X2|12|GG|NG|HC\d+[HA]))?$/, async (ctx) => { // follow a Smart / 7-Day pick (settled on its own market: 1X, X2, 12, GG, NG ...)
   const id = Number(ctx.match[1]);
   const r = predById.get(id);
   if (!r || !r.final || r.utc <= Date.now()) return ctx.answerCbQuery('This match has started — it can no longer be followed.', { show_alert: true });
@@ -6460,6 +6479,115 @@ bot.command('webhook', adminOnly(async (ctx) => {
     return reply(ctx, `🔌 <b>Telegram updates</b>: ${i.url ? 'webhook' : 'polling'}\n` + (i.url ? `Pending: ${i.pending_update_count}\n${i.last_error_message ? 'Last error: ' + esc(i.last_error_message) + ' (' + fmtDate(i.last_error_date * 1000) + ')\n' : 'No errors.\n'}` : '') + `Mode setting: WEBHOOK=${esc(process.env.WEBHOOK || 'auto')} · public URL: ${PUBLIC_URL ? 'set' : 'NOT set'}`);
   } catch (e) { return reply(ctx, '⚠️ ' + esc(e.message)); }
 }));
+
+
+// =====================================================================
+//  FEATURE PACK 5 — special +3 handicap (/handicap) · non-Asian (3-way / European) handicap
+// =====================================================================
+// The favourite is the side the blended model rates higher. The bet is on the UNDERDOG starting with +3 goals.
+// A match is listed only when BOTH rules pass for the favourite:
+//   1) it has not scored more than 3 goals in any of its last 5 matches
+//   2) it has not scored more than 3 goals in any of the last 5 head-to-head meetings of these two teams
+// Matches with fewer than 5 matches / 5 meetings on record are skipped (the rule cannot be proven).
+// Settlement (3-way): underdog wins the bet when it loses by 2 or fewer (or draws / wins). A favourite win by exactly 3 = "handicap draw" (counts as lost unless HCP_TIE_WINS=on); 4+ = lost.
+// ENV (all optional): HCP_LINE=3  HCP_N=5  HCP_FAV_MAX_GOALS=3  HCP_MIN_GAP=0.03  HCP_MIN_P=0  HCP_COUNT=8  HCP_H2H_MAX=25  HCP_TIE_WINS=off
+async function hcpH2H(m, st) { // newest first, oriented to this fixture: h = goals of m.home's team, a = goals of m.away's team
+  if (!m.extra) {
+    try {
+      const d = await getH2H(m.id);
+      const out = (d.matches || [])
+        .filter((x) => x.score && x.score.fullTime && x.score.fullTime.home != null)
+        .map((x) => { const same = x.homeTeam.id === m.homeId; return { date: x.utcDate, h: same ? x.score.fullTime.home : x.score.fullTime.away, a: same ? x.score.fullTime.away : x.score.fullTime.home }; })
+        .sort((p, q2) => new Date(q2.date) - new Date(p.date));
+      if (out.length) return out;
+    } catch (e) { /* plan without head-to-head: fall back to the home side's own history below */ }
+  }
+  try {
+    const hg = m.extra ? await teamHistory(m.slug, m.espnHomeId, m.homeFull) : (st.histH || []);
+    return hg.filter((g) => nameScore(g.opp, m.awayFull) >= 0.99).map((g) => ({ date: g.date, h: g.gf, a: g.ga }));
+  } catch (e) { return []; }
+}
+function hcpRule(goals) { // goals = favourite's goals, newest first
+  const last = goals.slice(0, HCP_N);
+  return { ok: last.length >= HCP_N && last.every((g) => g <= HCP_FAV_MAX_GOALS), n: last.length, last };
+}
+async function hcpPool() {
+  return cached('hcp:' + localDate(new Date()), 20 * 60e3, async () => {
+    await refineAll().catch(() => {});
+    const now = Date.now();
+    const base = await pool((await getMatchesToday()).filter((m) => m.utc > now), 3, async (m) => {
+      try {
+        const st = bestKnown(m, await statAnalysis(m));
+        const f = st && st.final;
+        if (!f || Math.abs(f.H - f.A) < HCP_MIN_GAP) return null;
+        const fav = f.H > f.A ? 'H' : 'A';
+        const hist = (fav === 'H' ? st.histH : st.histA) || [];
+        const r1 = hcpRule(hist.map((g) => g.gf)); // rule 1: favourite's own last N matches
+        if (!r1.ok) return null;
+        return { m, st, fav, r1, gap: Math.abs(f.H - f.A) };
+      } catch (e) { return null; }
+    });
+    const cands = base.filter(Boolean).sort((a, b) => b.gap - a.gap).slice(0, HCP_H2H_MAX);
+    const out = [];
+    for (const c of cands) { // sequential on purpose: head-to-head comes from football-data (10 requests/minute)
+      const h2h = await hcpH2H(c.m, c.st);
+      const r2 = hcpRule(h2h.map((x) => (c.fav === 'H' ? x.h : x.a))); // rule 2: favourite's goals in the last N meetings
+      if (!r2.ok) continue;
+      const bm = buildMarkets(c.m, c.st);
+      if (!bm) continue;
+      const g = c.fav === 'H' ? bm.grid : transpose(bm.grid); // rows = favourite goals
+      const L = HCP_LINE;
+      const pWin = gridSum(g, (i, j) => i - j < L), pTie = gridSum(g, (i, j) => i - j === L);
+      const dog = c.fav === 'H' ? 'A' : 'H';
+      const p = HCP_TIE_WINS ? pWin + pTie : pWin;
+      if (p < HCP_MIN_P) continue;
+      out.push({ ...c, r2, h2h: h2h.slice(0, HCP_N), pWin, pTie, p, dog, k: `HC${L}${dog}`, label: `${dog === 'H' ? c.m.home : c.m.away} (+${L})` });
+    }
+    return out.sort((a, b) => b.p - a.p);
+  });
+}
+function logHcp(z) { // track record + follow support
+  const { m, st } = z;
+  logPrediction(m, st, null);
+  const r = predById.get(m.id);
+  if (!r || r.res) return;
+  const odds = Math.max(1.01, +((1 / Math.max(z.p, 0.01)) * (1 - COMBO_MARGIN)).toFixed(2));
+  if (!r.hcp) r.hcp = { k: z.k, p: z.p, odds, label: z.label };
+  r.alt = r.alt || {};
+  r.alt[z.k] = { label: z.label, p: z.p, odds: r.hcp.odds };
+  predDirty.add(r.id); savePredLog();
+}
+async function renderHandicap(u) {
+  await resolveLog().catch(() => {});
+  const L = HCP_LINE;
+  const nav = Markup.inlineKeyboard([[Markup.button.callback('🛡 Double chance', 'dc'), Markup.button.callback('📐 Handicaps', 'mk:hcp')]]);
+  const all = byLeague(await hcpPool(), u);
+  const head = `🧱 <b>Special +${L} handicap</b> <i>(3-way, not Asian)</i>\n<i>Bet on the underdog starting +${L} goals. Listed only when the favourite scored ${HCP_FAV_MAX_GOALS} or fewer goals in each of its last ${HCP_N} matches AND in each of the last ${HCP_N} head-to-heads. The bet loses if the favourite wins by ${L + 1}+ goals${HCP_TIE_WINS ? '' : ` (a win by exactly ${L} is the "handicap draw" and also loses)`}.</i>\n\n`;
+  if (!all.length) return { text: head + `😴 No match today passes both rules (or there is not enough ${HCP_N}-match / ${HCP_N}-meeting history). Check again later.\n\n` + sectionLine('handicap') + t(u, 'disc'), kb: nav };
+  const shown = all.slice(0, HCP_COUNT);
+  shown.forEach(logHcp);
+  let tx = head + '📌 <i>Tap a number below to follow a pick — I\'ll message you the result.</i>\n\n';
+  shown.forEach((z, i) => {
+    const { m } = z, favName = z.fav === 'H' ? m.home : m.away;
+    tx += `${i + 1}. ${dotOf(z.p)} <b>${esc(m.home)} vs ${esc(m.away)}</b>\n   🕒 ${fmtTime(m.utc)} · ${esc(m.compName)}\n`;
+    tx += `   👉 <b>${esc(z.label)}</b> — favourite: ${esc(favName)}\n`;
+    tx += `   📊 Handicap wins ${pct(z.pWin)}% · fair ${fair(z.pWin)}` + (z.pTie >= 0.01 ? ` · exact ${L}-goal win by favourite ${pct(z.pTie)}%` : '') + '\n';
+    tx += `   ✅ ${esc(favName)} goals, last ${HCP_N} matches: ${z.r1.last.join(' · ')}\n`;
+    tx += `   ✅ ${esc(favName)} goals, last ${HCP_N} head-to-heads: ${z.r2.last.join(' · ')}\n\n`;
+  });
+  tx += sectionLine('handicap') + t(u, 'disc');
+  const btns = shown.map((z, i) => Markup.button.callback(`📌 ${i + 1}`, `fc:${z.m.id}:${z.k}`));
+  const rows = [];
+  for (let i = 0; i < btns.length; i += 5) rows.push(btns.slice(i, i + 5));
+  return { text: tx, kb: Markup.inlineKeyboard([...rows, ...nav.reply_markup.inline_keyboard]) };
+}
+const handicapH = toolHandler((ctx) => renderHandicap(ctx.u));
+bot.command(['handicap', 'handicap3', 'hcp3'], needPremium(detach(handicapH)));
+bot.action('handicap', async (ctx) => {
+  await ctx.answerCbQuery().catch(() => {});
+  if (!ctx.premium) return paywall(ctx, `🔒 <b>+${HCP_LINE} Handicap</b> is a Premium feature.`);
+  handicapH(ctx).catch(console.error);
+});
 
 bot.catch((err) => console.error('Bot error:', err));
 process.on('unhandledRejection', (e) => console.error('Unhandled rejection:', e));
