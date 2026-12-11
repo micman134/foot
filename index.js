@@ -106,6 +106,7 @@ const COMBO_GOALS = process.env.COMBO_GOALS !== 'off';                   // /sma
 const COMBO_MIN_ODDS = Number(process.env.COMBO_MIN_ODDS || 1.15);       // minimum FAIR odds for a 1X / X2 / 12 / GG / NG pick (raise to 1.25+ to skip very short prices)
 const HCP_LINE = Math.max(1, Math.round(Number(process.env.HCP_LINE || 3)));            // special handicap line: the UNDERDOG starts with +HCP_LINE goals (3-way / European, not Asian)
 const HCP_N = Math.max(1, Number(process.env.HCP_N || 5));                              // last N matches AND last N head-to-heads that must satisfy the rule
+const HCP_MAX_WINS = Math.max(0, Number(process.env.HCP_MAX_WINS ?? 1));                 // how many of the last N matches (and, separately, last N head-to-heads) the favourite may have "won" once +HCP_LINE is added to the other side and still pass
 const HCP_HIST_STRICT = /^(on|1|true|yes)$/i.test(String(process.env.HCP_HIST_STRICT || 'off')); // off = in the history, a favourite win by exactly HCP_LINE goals is only a "handicap draw" (not a win) and passes · on = it counts as a win and disqualifies
 const HCP_MIN_GAP = Number(process.env.HCP_MIN_GAP || 0.03);                            // favourite must lead the other side by this much probability (no clear favourite = skipped)
 const HCP_MIN_P = Number(process.env.HCP_MIN_P || 0);                                   // optional: minimum model chance for the handicap to be listed
@@ -6489,13 +6490,13 @@ bot.command('webhook', adminOnly(async (ctx) => {
 // =====================================================================
 // The favourite is the side the blended model rates higher. The bet is on the UNDERDOG starting with +3 goals.
 // A match is listed only when BOTH rules pass for the favourite:
-//   1) in each of its last 5 matches, the favourite did NOT win once 3 goals are added to its opponent's score (i.e. it never won by 4+ goals)
-//   2) in each of the last 5 head-to-head meetings, the favourite did NOT win once 3 goals are added to the underdog's score (same test)
+//   1) in its last 5 matches, the favourite won at most HCP_MAX_WINS (1) time once 3 goals are added to its opponent's score (i.e. at most one win by 4+ goals)
+//   2) in the last 5 head-to-head meetings, the favourite won at most HCP_MAX_WINS (1) time once 3 goals are added to the underdog's score (same test)
 // Matches with fewer than 5 matches / 5 meetings on record are skipped (the rule cannot be proven).
 // Settlement (3-way): underdog wins the bet when it loses by 2 or fewer (or draws / wins). A favourite win by exactly 3 = "handicap draw" (counts as lost unless HCP_TIE_WINS=on); 4+ = lost.
 // The real bookmaker price of the +3 bet (The Odds API spreads / alternate_spreads, best price across books) is shown when found. There is NO odds cap: any price is listed.
 // Whole-number lines on that feed are 2-way (stake back on an exact 3-goal win), so the 3-way price is equal or higher.
-// ENV (all optional): HCP_HIST_STRICT=off  HCP_ODDS=on  HCP_ODDS_MAX=10  HCP_UNPRICED=on  HCP_LINE=3  HCP_N=5  HCP_MIN_GAP=0.03  HCP_MIN_P=0  HCP_COUNT=8  HCP_H2H_MAX=25  HCP_TIE_WINS=off
+// ENV (all optional): HCP_MAX_WINS=1  HCP_HIST_STRICT=off  HCP_ODDS=on  HCP_ODDS_MAX=10  HCP_UNPRICED=on  HCP_LINE=3  HCP_N=5  HCP_MIN_GAP=0.03  HCP_MIN_P=0  HCP_COUNT=8  HCP_H2H_MAX=25  HCP_TIE_WINS=off
 async function hcpH2H(m, st) { // newest first, oriented to this fixture: h = goals of m.home's team, a = goals of m.away's team
   if (!m.extra) {
     try {
@@ -6516,7 +6517,8 @@ function hcpRule(games) { // games = [{ gf: favourite's goals, ga: opponent's go
   // Add HCP_LINE goals to the opponent: the favourite "won" only if gf > ga + HCP_LINE (strict mode: gf >= ga + HCP_LINE).
   const last = games.slice(0, HCP_N);
   const lim = HCP_HIST_STRICT ? HCP_LINE - 1 : HCP_LINE;
-  return { ok: last.length >= HCP_N && last.every((g) => g.gf - g.ga <= lim), n: last.length, last: last.map((g) => `${g.gf}-${g.ga}`) };
+  const wins = last.filter((g) => g.gf - g.ga > lim).length;
+  return { ok: last.length >= HCP_N && wins <= HCP_MAX_WINS, n: last.length, wins, last: last.map((g) => `${g.gf}-${g.ga}`) };
 }
 const hxDay = { day: '', n: 0 };
 async function hcpPrice(m, dog) { // real price of the underdog at +HCP_LINE: { best, avg, n, bk } or null when no book lists that line
@@ -6604,7 +6606,7 @@ async function renderHandicap(u) {
   const L = HCP_LINE;
   const nav = Markup.inlineKeyboard([[Markup.button.callback('🛡 Double chance', 'dc'), Markup.button.callback('📐 Handicaps', 'mk:hcp')]]);
   const all = byLeague(await hcpPool(), u);
-  const head = `🧱 <b>Special +${L} handicap</b> <i>(3-way, not Asian)</i>\n<i>Bet on the underdog starting +${L} goals. Listed only when the favourite did NOT win in any of its last ${HCP_N} matches once ${L} goals are added to its opponent's score, AND did NOT win in any of the last ${HCP_N} head-to-heads once ${L} goals are added to the underdog's score${HCP_HIST_STRICT ? ' (an exact ' + L + '-goal win also counts as a win)' : ''}. No odds limit is applied. The bet loses if the favourite wins by ${L + 1}+ goals${HCP_TIE_WINS ? '' : ` (a win by exactly ${L} is the "handicap draw" and also loses)`}.</i>\n\n`;
+  const head = `🧱 <b>Special +${L} handicap</b> <i>(3-way, not Asian)</i>\n<i>Bet on the underdog starting +${L} goals. Listed only when the favourite won at most ${HCP_MAX_WINS} of its last ${HCP_N} matches once ${L} goals are added to its opponent's score, AND at most ${HCP_MAX_WINS} of the last ${HCP_N} head-to-heads once ${L} goals are added to the underdog's score${HCP_HIST_STRICT ? ' (an exact ' + L + '-goal win also counts as a win)' : ''}. No odds limit is applied. The bet loses if the favourite wins by ${L + 1}+ goals${HCP_TIE_WINS ? '' : ` (a win by exactly ${L} is the "handicap draw" and also loses)`}.</i>\n\n`;
   const priced = all.filter((z) => z.price).slice(0, HCP_COUNT);
   const noPrice = HCP_UNPRICED ? all.filter((z) => !z.price).slice(0, 5) : [];
   if (!priced.length && !noPrice.length) {
@@ -6618,8 +6620,8 @@ async function renderHandicap(u) {
       ? `   💰 +${L} price <b>${z.price.best.toFixed(2)}</b> @ ${esc(z.price.bk)}${z.price.n > 1 ? ` (avg ${z.price.avg.toFixed(2)}, ${z.price.n} books)` : ''}\n`
       : `   💰 No +${L} price found on the odds feed — check your bookie for the +${L} line\n`;
     tx += `   📊 Model: handicap wins ${pct(z.pWin)}%` + (z.pTie >= 0.01 ? ` · exact ${L}-goal win by favourite ${pct(z.pTie)}%` : '') + '\n';
-    tx += `   ✅ ${esc(favName)} last ${HCP_N} matches (their score first): ${z.r1.last.join(' · ')} — never won with +${L} added to the opponent\n`;
-    tx += `   ✅ ${esc(favName)} last ${HCP_N} head-to-heads (their score first): ${z.r2.last.join(' · ')} — never won with +${L} added to the other side\n\n`;
+    tx += `   ✅ ${esc(favName)} last ${HCP_N} matches (their score first): ${z.r1.last.join(' · ')} — won ${z.r1.wins} of ${HCP_N} with +${L} added to the opponent\n`;
+    tx += `   ✅ ${esc(favName)} last ${HCP_N} head-to-heads (their score first): ${z.r2.last.join(' · ')} — won ${z.r2.wins} of ${HCP_N} with +${L} added to the other side\n\n`;
     return tx;
   };
   let tx = head;
