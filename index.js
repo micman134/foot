@@ -107,6 +107,8 @@ const COMBO_MIN_ODDS = Number(process.env.COMBO_MIN_ODDS || 1.15);       // mini
 const HCP_LINE = Math.max(1, Math.round(Number(process.env.HCP_LINE || 3)));            // special handicap line: the UNDERDOG starts with +HCP_LINE goals (3-way / European, not Asian)
 const HCP_N = Math.max(1, Number(process.env.HCP_N || 5));                              // last N head-to-heads that are compared with the handicap
 const HCP_MAX_WINS = Math.max(0, Number(process.env.HCP_MAX_WINS ?? 1));                 // how many of the last N head-to-heads the favourite may have "won" once +HCP_LINE is added to the other side and still pass
+const HCP_MIN_EDGE = Number(process.env.HCP_MIN_EDGE ?? 0.04);                         // +HCP_LINE bet must beat the bookmaker's implied chance (1/price) by at least this much, or it is dropped (0 = off)
+const SMART_MIN_EDGE = Number(process.env.SMART_MIN_EDGE ?? 0);                         // Smart / 7-Day: model chance must beat the de-vigged market chance by this much (win / double-chance picks only; 0 = off, 0.02 is already strict)
 const HCP_HIST_STRICT = /^(on|1|true|yes)$/i.test(String(process.env.HCP_HIST_STRICT || 'off')); // off = in the history, a favourite win by exactly HCP_LINE goals is only a "handicap draw" (not a win) and passes · on = it counts as a win and disqualifies
 const HCP_MIN_GAP = Number(process.env.HCP_MIN_GAP || 0.03);                            // favourite must lead the other side by this much probability (no clear favourite = skipped)
 const HCP_MIN_P = Number(process.env.HCP_MIN_P || 0);                                   // optional: minimum model chance for the handicap to be listed
@@ -163,7 +165,6 @@ const MIN_BEST3_GAMES = Number(process.env.MIN_BEST3_GAMES || 5);   // both team
 const BEST3_MIN_CONF = Number(process.env.BEST3_MIN_CONF || 0.4);   // minimum blended probability for the pick
 // "Popular" clubs that Best 3 never touches (matched loosely by name). Add more with EXTRA_BIG_CLUBS="Club A,Club B"
 const BIG_CLUBS = [
-  'Manchester City',
 ].concat((process.env.EXTRA_BIG_CLUBS || '').split(',').map((x) => x.trim()).filter(Boolean));
 const PAGE_SIZE = 6;
 
@@ -2030,6 +2031,7 @@ function comboScore(m, st, minConf = 0, allow = null) {
   const agreeN = srcs.filter(supports).length;
   const agree = agreeN / srcs.length;
   const ref = goals ? pick.p : mktP(pick.k, m.odds.probs);
+  if (!goals && SMART_MIN_EDGE > 0 && pick.p - ref < SMART_MIN_EDGE) return null; // no edge over the market -> skipped
   const edge = Math.max(-0.04, Math.min(0.04, pick.p - ref));
   const side = pick.k === 'H' || pick.k === '1X' ? st.hp : pick.k === 'A' || pick.k === 'X2' ? st.ap : null;
   const tired = side && side.restDays != null && side.restDays < 3 ? 0.02 : 0;
@@ -6663,7 +6665,8 @@ async function hcpPool() {
     }
     out.sort((a, b) => b.p - a.p);
     for (const z of out) z.price = await hcpPrice(z.m, z.dog); // sequential, strongest first, until the daily look-up budget is used
-    return out;
+    for (const z of out) z.edge = z.price ? z.p - 1 / z.price.best : null;
+    return HCP_MIN_EDGE > 0 ? out.filter((z) => !z.price || z.edge >= HCP_MIN_EDGE) : out; // priced picks with no real edge over the price are dropped
   });
 }
 function logHcp(z) { // track record + follow support
@@ -6693,7 +6696,7 @@ async function renderHandicap(u) {
     let tx = `${i + 1}. ${dotOf(z.p)} <b>${esc(m.home)} vs ${esc(m.away)}</b>\n   🕒 ${fmtTime(m.utc)} · ${esc(m.compName)}\n`;
     tx += `   👉 <b>${esc(z.label)}</b> — favourite: ${esc(favName)}\n`;
     tx += tag === 'priced'
-      ? `   💰 +${L} price <b>${z.price.best.toFixed(2)}</b> @ ${esc(z.price.bk)}${z.price.n > 1 ? ` (avg ${z.price.avg.toFixed(2)}, ${z.price.n} books)` : ''}\n`
+      ? `   💰 +${L} price <b>${z.price.best.toFixed(2)}</b> @ ${esc(z.price.bk)}${z.price.n > 1 ? ` (avg ${z.price.avg.toFixed(2)}, ${z.price.n} books)` : ''} · edge ${z.edge >= 0 ? '+' : ''}${(z.edge * 100).toFixed(1)}%\n`
       : `   💰 No +${L} price found on the odds feed — check your bookie for the +${L} line\n`;
     tx += `   📊 Model: handicap wins ${pct(z.pWin)}%` + (z.pTie >= 0.01 ? ` · exact ${L}-goal win by favourite ${pct(z.pTie)}%` : '') + '\n';
     tx += `   🔁 Last ${HCP_N} head-to-heads vs the +${L} handicap (${esc(favName)} score first): ${z.r2.last.join(' · ')}\n`;
