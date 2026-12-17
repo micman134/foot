@@ -2630,7 +2630,7 @@ const validTz = (tz) => { try { new Intl.DateTimeFormat('en', { timeZone: tz });
 // ---------- Languages: English · Pidgin · Français ----------
 const CMD_LIST =
   '<b>📋 All commands</b>\n' +
-  '\n🔥 <b>Picks</b>\n/picks · /best10 · /top5 · /best3 · /best1 · /best10pro · /potw · /vip · /week\n/bestodds · /deep [team] · /oddscheck\n/smart10 · /smart5 · /smart3\n/week [days] [per day] [min %] [dc|win|goals]\n' +
+  '\n🔥 <b>Picks</b>\n/picks · /best10 · /top5 · /best3 · /best1 · /best10pro · /potw · /vip · /week\n/bestodds · /deep [team] · /oddscheck\n/smart10 · /smart5 · /smart3\n/odds2 · /win80\n/week [days] [per day] [min %] [dc|win|goals]\n' +
   '\n⚽ <b>Matches</b>\n/today · /live · /table · /predict · /matches\n' +
   '\n📈 <b>Markets</b> <i>(Premium)</i>\n/markets · /value · /goals · /dc · /scores\n/result · /htft · /combos · /handicaps · /market\n/handicap (special +3, non-Asian)\n' +
   '\n🎯 <b>Accumulators</b> <i>(Premium)</i>\n/accas · /acca · /safe · /weekend\n' +
@@ -5188,6 +5188,84 @@ for (const kind of Object.keys(SMART)) {
 }
 const smartMenu = (ctx) => reply(ctx, '🎯 <b>Smart picks</b>\n━━━━━━━━━━━━━━\nChoose one 👇' + (hasPremium(ctx.u) ? '' : '\n\n<i>🔒 = Premium.</i>'),
   withNav(null, [Object.keys(SMART).map((x) => Markup.button.callback((SMART[x][1] && !hasPremium(ctx.u) && !isFree(x) ? '🔒 ' : '') + SMART[x][0], x))]));
+// ----- /odds2 : most likely ~2.00 slip built from today's Smart picks -----
+const ODDS2_MIN = Number(process.env.ODDS2_MIN || 2.0);
+const ODDS2_MAX = Number(process.env.ODDS2_MAX || 2.4);
+function buildOdds2(list) {
+  const legs = list.map((x) => {
+    const p = x.sc.pick;
+    const o = p.fair ? Math.max(1.01, p.odds * (1 - COMBO_MARGIN)) : bestPx(x.m, p);
+    return { x, p: p.p, o };
+  }).filter((l) => l.o > 1.01);
+  let best = null;
+  const consider = (combo) => {
+    const odds = combo.reduce((a, l) => a * l.o, 1);
+    if (odds < ODDS2_MIN || odds > ODDS2_MAX) return;
+    const prob = combo.reduce((a, l) => a * l.p, 1);
+    if (!best || prob > best.prob) best = { combo, odds, prob };
+  };
+  for (let i = 0; i < legs.length; i++)
+    for (let j = i + 1; j < legs.length; j++) consider([legs[i], legs[j]]);
+  if (!best)
+    for (let i = 0; i < legs.length; i++)
+      for (let j = i + 1; j < legs.length; j++)
+        for (let k = j + 1; k < legs.length; k++) consider([legs[i], legs[j], legs[k]]);
+  return best;
+}
+const odds2H = toolHandler(async (ctx) => {
+  const all = (await computeSmart()).filter((x) => x.m.utc > Date.now());
+  const list = applyPrefs(all, ctx.u);
+  for (const x of list) if (x.sc.pick.k === 'GG' || x.sc.pick.k === 'NG') await ensureGoalOdds(x.m).catch(() => null);
+  const b = buildOdds2(list);
+  if (!b) return { text: '😴 No combination of today\'s picks lands near 2.00 odds. I won\'t force one.\n\n' + t(ctx.u, 'disc'), kb: null };
+  let tx = `🎟 <b>Two-Odds slip (~${b.odds.toFixed(2)})</b>\n<i>The most likely combination near 2.00 from today's Smart picks. Fair-odds legs are estimates, so check your bookie pays at least that.</i>\n\n`;
+  b.combo.forEach(({ x, p }, i) => {
+    const { m, sc } = x;
+    tx += `${i + 1}. <b>${esc(m.home)} vs ${esc(m.away)}</b>\n   🕒 ${fmtTime(m.utc)} · ${esc(m.compName)}\n   👉 <b>${esc(sc.pick.label)}</b> (${sc.pick.sign}) ${oddsTxt(sc.pick)} · ${pct(p)}% confidence\n\n`;
+  });
+  tx += `📊 Combined odds <b>${b.odds.toFixed(2)}</b> · chance all legs win <b>${pct(b.prob)}%</b>\n⚠️ <i>No slip is guaranteed. Expect to lose about ${pct(1 - b.prob)}% of the time. Stake only what you can afford to lose.</i>\n\n` + t(ctx.u, 'disc');
+  const fb = b.combo.map(({ x }, i) => Markup.button.callback(`📌 ${i + 1}`, `fc:${x.m.id}:${x.sc.pick.k}`));
+  return { text: tx, kb: Markup.inlineKeyboard([fb]) };
+});
+bot.command(['odds2', 'twoodds', '2odds'], needPremium(detach(odds2H)));
+
+// ----- /win80 : slip whose estimated joint chance stays >= SAFE_P, any number of matches -----
+const SAFE_P = Number(process.env.SAFE_P || 0.80);
+async function buildSafe(u) {
+  const all = (await computeSmart()).filter((x) => x.m.utc > Date.now());
+  const list = applyPrefs(all, u)
+    .filter((x) => x.sc && x.sc.pick && x.sc.pick.p > 0)
+    .sort((a, b) => b.sc.pick.p - a.sc.pick.p);
+  const legs = [];
+  let prob = 1;
+  for (const x of list) {
+    const p = x.sc.pick.p;
+    if (prob * p < SAFE_P) break;
+    legs.push(x);
+    prob *= p;
+  }
+  return { legs, prob, considered: list.length };
+}
+const win80H = toolHandler(async (ctx) => {
+  const b = await buildSafe(ctx.u);
+  if (!b.legs.length)
+    return { text: `😴 No pick reaches ${Math.round(SAFE_P * 100)}% today (${b.considered} matches checked). I won't lower the bar — try again later or tomorrow.\n\n` + t(ctx.u, 'disc'), kb: null };
+  for (const x of b.legs) if (x.sc.pick.k === 'GG' || x.sc.pick.k === 'NG') await ensureGoalOdds(x.m).catch(() => null);
+  let total = 1;
+  let tx = `🛡 <b>Safe slip — estimated ${pct(b.prob)}% to win</b>\n<i>Legs are added only while the combined chance stays at ${Math.round(SAFE_P * 100)}%+. Safer means shorter odds. Fair-odds legs are estimates: check your bookie pays at least that.</i>\n\n`;
+  b.legs.forEach((x, i) => {
+    const { m, sc } = x;
+    const p = sc.pick;
+    const o = p.fair ? Math.max(1.01, p.odds * (1 - COMBO_MARGIN)) : bestPx(m, p);
+    total *= o;
+    tx += `${i + 1}. <b>${esc(m.home)} vs ${esc(m.away)}</b>\n   🕒 ${fmtTime(m.utc)} · ${esc(m.compName)}\n   👉 <b>${esc(p.label)}</b> (${p.sign}) ${oddsTxt(p)} · ${pct(p.p)}% confidence\n\n`;
+  });
+  tx += `📊 Legs: <b>${b.legs.length}</b> · Combined odds ≈ <b>${total.toFixed(2)}</b> · Chance all win ≈ <b>${pct(b.prob)}%</b>\n⚠️ <i>Estimate only, not a guarantee. Even at 80%, about 1 slip in 5 loses. Stake only what you can afford to lose.</i>\n\n` + t(ctx.u, 'disc');
+  const fb = b.legs.map((x, i) => Markup.button.callback(`📌 ${i + 1}`, `fc:${x.m.id}:${x.sc.pick.k}`));
+  return { text: tx, kb: Markup.inlineKeyboard([fb]) };
+});
+bot.command(['win80', 'safe80'], needPremium(detach(win80H)));
+
 bot.command('smart', detach(smartMenu));
 bot.action('smart', async (ctx) => { await ctx.answerCbQuery().catch(() => {}); smartMenu(ctx).catch(console.error); });
 // ----- 7-Day picks: /week [days] [per day] [min %] [dc|win|goals|all]  (Premium) -----
